@@ -565,7 +565,7 @@ class DotCacheTests(GeneralBase):
         dc = self.dc()
         for n in ("puppeteer", "torch", "mystery", "devclean", "uv"):
             write(os.path.join(dc, n, "f.bin"), "x" * 4096)
-        for n in ("hub", "datasets"):
+        for n in ("hub", "datasets", "xet"):
             write(os.path.join(dc, "huggingface", n, "f.bin"), "x" * 4096)
         write(os.path.join(dc, "huggingface", "token"), "hf_secret")
         d = self.by_key(self.scan())
@@ -580,11 +580,14 @@ class DotCacheTests(GeneralBase):
         self.assertEqual(d["dotcache:torch"].restore, "Downloaded again on demand.")
         hf = d["dotcache:huggingface"]
         self.assertEqual((hf.kind, hf.argv),
-                         ("paths", ["rm", "-rf", "--", os.path.join(dc, "huggingface", "hub"),
-                                    os.path.join(dc, "huggingface", "datasets")]))
+                         ("paths", ["rm", "-rf", "--", os.path.join(dc, "huggingface", "datasets"),
+                                    os.path.join(dc, "huggingface", "xet")]))
+        self.assertEqual(hf.label, "Hugging Face download cache")
+        self.assertEqual((hf.category, hf.tier), ("Cache", core.CAUTION))
         self.assertFalse(hf.preselect)
         self.assertIn("huggingface-cli login is kept", hf.cost)
-        self.assertIn("~/.cache/huggingface/hub", hf.deletes)
+        self.assertIn("~/.cache/huggingface/datasets", hf.deletes)
+        self.assertNotIn("/hub", hf.deletes)
         self.assertGreater(hf.size, 0)
         self.assertNotIn("dotcache:devclean", d)
         self.assertNotIn("dotcache:uv", d)
@@ -601,17 +604,47 @@ class DotCacheTests(GeneralBase):
                          (core.CAUTION, general.SIGNIN_WARNING))
         self.assertEqual((d["dotcache:pip"].tier, d["dotcache:pip"].preselect), (core.SAFE, True))
 
-    def test_huggingface_clean_keeps_token(self):
+    def test_huggingface_clean_keeps_token_and_hub(self):
         dc = self.dc()
         write(os.path.join(dc, "huggingface", "hub", "m.bin"), "x" * 4096)
+        write(os.path.join(dc, "huggingface", "datasets", "m.bin"), "x" * 4096)
         write(os.path.join(dc, "huggingface", "xet", "m.bin"), "x" * 4096)
         write(os.path.join(dc, "huggingface", "token"), "hf_secret")
         hf = self.by_key(self.scan())["dotcache:huggingface"]
         ok, msg = core.execute_item(hf, self.cfg, runner=subprocess.run, env=core.Env.fake())
         self.assertTrue(ok, msg)
         self.assertTrue(os.path.isfile(os.path.join(dc, "huggingface", "token")))
-        self.assertFalse(os.path.exists(os.path.join(dc, "huggingface", "hub")))
+        self.assertTrue(os.path.isfile(os.path.join(dc, "huggingface", "hub", "m.bin")))
+        self.assertFalse(os.path.exists(os.path.join(dc, "huggingface", "datasets")))
         self.assertFalse(os.path.exists(os.path.join(dc, "huggingface", "xet")))
+
+    def test_hf_only_hub_gives_no_leftover_row(self):
+        dc = self.dc()
+        write(os.path.join(dc, "huggingface", "hub", "m.bin"), "x" * 4096)
+        write(os.path.join(dc, "huggingface", "token"), "hf_secret")
+        self.assertNotIn("dotcache:huggingface", self.by_key(self.scan()))
+
+    def test_hf_hub_not_deletable_whole(self):
+        dc = self.dc()
+        write(os.path.join(dc, "huggingface", "hub", "m.bin"), "x" * 4096)
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(os.path.join(dc, "huggingface", "hub"), self.cfg)
+
+    def test_old_combined_hf_selection_refused(self):
+        dc = self.dc()
+        hf = os.path.join(dc, "huggingface")
+        hub, datasets = os.path.join(hf, "hub"), os.path.join(hf, "datasets")
+        write(os.path.join(hub, "m.bin"), "x" * 4096)
+        write(os.path.join(datasets, "m.bin"), "x" * 4096)
+        old = core.Item(key="dotcache:huggingface", category="Cache", label="Hugging Face models",
+                        tier=core.CAUTION, kind="paths", path=hf,
+                        argv=["rm", "-rf", "--", hub, datasets])
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(old, self.cfg, env=core.Env.fake())
+        self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+        ok, msg = core.execute_item(old, self.cfg, runner=core.fixture_runner, env=core.Env.fake())
+        self.assertFalse(ok)
+        self.assertTrue(os.path.isdir(hub) and os.path.isdir(datasets))
 
     def test_dot_cache_symlinks_not_offered(self):
         dc = self.dc()
@@ -626,7 +659,7 @@ class DotCacheTests(GeneralBase):
 
     def test_paths_gate_refuses_foreign_path(self):
         dc = self.dc()
-        write(os.path.join(dc, "huggingface", "hub", "m.bin"), "x" * 4096)
+        write(os.path.join(dc, "huggingface", "datasets", "m.bin"), "x" * 4096)
         hf = self.by_key(self.scan())["dotcache:huggingface"]
         hf.argv = hf.argv + [os.path.join(self.home, "Documents")]
         with self.assertRaises(core.UnsafeTarget):
@@ -636,16 +669,16 @@ class DotCacheTests(GeneralBase):
             core.validate_item(hf, self.cfg, env=core.Env.fake())
 
     def _hf_item(self):
-        write(os.path.join(self.dc(), "huggingface", "hub", "m.bin"), "x" * 4096)
+        write(os.path.join(self.dc(), "huggingface", "datasets", "m.bin"), "x" * 4096)
         return self.by_key(self.scan())["dotcache:huggingface"]
 
     def test_paths_gate_direct_checks(self):
         hf = self._hf_item()
-        hub = hf.argv[3]
+        datasets = hf.argv[3]
         core._validate_paths_of(hf, self.cfg)          # the real item passes
         for argv in (hf.argv + [os.path.join(self.home, "Documents")],   # (a) foreign path
                      ["rm", "-rf", "--"],                                 # (b) nothing to delete
-                     ["rm", "-r", "--", hub]):                            # (c) wrong prefix
+                     ["rm", "-r", "--", datasets]):                       # (c) wrong prefix
             hf.argv = argv
             with self.assertRaises(core.UnsafeTarget, msg=argv):
                 core._validate_paths_of(hf, self.cfg)
@@ -659,7 +692,7 @@ class DotCacheTests(GeneralBase):
         real = core.validate_path
 
         def fake(path, cfg):
-            if path.endswith(os.path.join("huggingface", "hub")):
+            if path.endswith(os.path.join("huggingface", "datasets")):
                 raise core.UnsafeTarget("nope")
             return real(path, cfg)
         with mock.patch.object(core, "validate_path", fake):
@@ -672,7 +705,7 @@ class DotCacheTests(GeneralBase):
     def test_case_variants_never_offered_whole_and_refused(self):
         dc = self.dc()
         write(os.path.join(dc, "HuggingFace", "token"), "hf_secret")
-        write(os.path.join(dc, "HuggingFace", "hub", "m.bin"), "x" * 4096)
+        write(os.path.join(dc, "HuggingFace", "datasets", "m.bin"), "x" * 4096)
         write(os.path.join(dc, "DevClean", "f"), "x")
         write(os.path.join(dc, "UV", "f"), "x")
         d = self.by_key(self.scan())
@@ -680,26 +713,30 @@ class DotCacheTests(GeneralBase):
         self.assertNotIn("dotcache:UV", d)
         hf = d["dotcache:HuggingFace"]
         self.assertEqual((hf.kind, hf.argv),
-                         ("paths", ["rm", "-rf", "--", os.path.join(dc, "HuggingFace", "hub")]))
+                         ("paths", ["rm", "-rf", "--", os.path.join(dc, "HuggingFace", "datasets")]))
         for n in ("HuggingFace", "DevClean", "UV"):
             with self.assertRaises(core.UnsafeTarget, msg=n):
                 core.validate_path(os.path.join(dc, n), self.cfg)
+        write(os.path.join(dc, "HuggingFace", "XET", "f"), "x")
+        core.validate_path(os.path.join(dc, "HuggingFace", "XET"), self.cfg)
         write(os.path.join(dc, "HuggingFace", "HUB", "f"), "x")
-        core.validate_path(os.path.join(dc, "HuggingFace", "HUB"), self.cfg)
-        with self.assertRaises(core.UnsafeTarget):
-            core.validate_path(os.path.join(dc, "HuggingFace", "token"), self.cfg)
+        for n in ("token", "HUB"):
+            with self.assertRaises(core.UnsafeTarget, msg=n):
+                core.validate_path(os.path.join(dc, "HuggingFace", n), self.cfg)
 
     def test_validate_path_rules_4d_4e(self):
         dc = self.dc()
         for n in ("puppeteer", "devclean", "uv"):
             write(os.path.join(dc, n, "f"), "x")
-        write(os.path.join(dc, "huggingface", "hub", "f"), "x")
+        for n in ("hub", "datasets", "xet", "other"):
+            write(os.path.join(dc, "huggingface", n, "f"), "x")
         write(os.path.join(dc, "huggingface", "token"), "x")
-        write(os.path.join(dc, "huggingface", "other", "f"), "x")
         core.validate_path(os.path.join(dc, "puppeteer"), self.cfg)
-        core.validate_path(os.path.join(dc, "huggingface", "hub"), self.cfg)
+        core.validate_path(os.path.join(dc, "huggingface", "datasets"), self.cfg)
+        core.validate_path(os.path.join(dc, "huggingface", "xet"), self.cfg)
         for p in (dc, os.path.join(dc, "devclean"), os.path.join(dc, "uv"),
                   os.path.join(dc, "huggingface"), os.path.join(dc, "huggingface", "token"),
+                  os.path.join(dc, "huggingface", "hub"),
                   os.path.join(dc, "huggingface", "other")):
             with self.assertRaises(core.UnsafeTarget, msg=p):
                 core.validate_path(p, self.cfg)

@@ -1564,7 +1564,10 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     sim, env = resolve_providers(cfg, sim, env)
     xr = (xcode_check or env.xcode_running)()
     items, project_warnings = [], []
-    items += scan_projects(cfg, project_warnings)
+    # Model findings ride on the project walk (no second walk); Hugging Face items carry
+    # their size already, so size_of below skips them.
+    mf = _models().Finder(cfg, env)
+    items += scan_projects(cfg, project_warnings, visit=mf.visit)
     items += scan_fixed(cfg, xr)
     items += scan_gradle_versions(cfg)
     items += scan_device_support(cfg)
@@ -1580,6 +1583,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += g.scan_app_caches(cfg, env, warnings)
     items += _browsers().scan_browsers(cfg, env, warnings)
     items += g.scan_dot_cache(cfg, env, warnings)
+    items += mf.items + _models().scan_cache_hub(cfg, env, mf.seen)
     app_items, app_bytes = _apps().scan_apps(cfg, env, now, warnings)
     items += app_items
     items += g.scan_logs(cfg, now)
@@ -1692,6 +1696,10 @@ def validate_path(path: str, cfg: Config) -> str:
             return real
         if base in WEB_ARTIFACTS and os.path.isfile(os.path.join(parent, "package.json")):
             return real
+        # A Hugging Face cache entry the project walk reaches (no symlink, prune or depth
+        # escape on the way), never one directly in a root.
+        if _models().allowed_path(real, cfg):
+            return real
         raise UnsafeTarget(f"not a recognised build artifact folder: {real}")
     if within_ci(real, cfg.p("Documents")):
         raise UnsafeTarget(f"personal files under ~/Documents: {real}")
@@ -1720,11 +1728,15 @@ def validate_path(path: str, cfg: Config) -> str:
         if (parent.casefold() == dc_real and base.casefold() not in g.DOT_CACHE_SKIP
                 and base.casefold() != "huggingface"):
             return real
-        # 4e. Hugging Face: only its hub, datasets and xet folders, never the login token
+        # 4e. Hugging Face: only its datasets and xet folders, never the login token, and
+        # never hub whole (its entries are rows of their own, 4e2)
         if (os.path.basename(parent).casefold() == "huggingface"
                 and os.path.dirname(parent).casefold() == dc_real
                 and not os.path.islink(parent) and base.casefold() in g.HF_DOWNLOAD_DIRS):
             return real
+    # 4e2. A Hugging Face entry directly in ~/.cache/huggingface/hub (no symlink on the way)
+    if _models().allowed_path(real, cfg):
+        return real
     # 4f. Chromium browsers: only the exact model and cache folder names, never through a
     # symlink, never in System Profile or Guest Profile. (Running browsers: validate_item's
     # rescan.)
@@ -1804,6 +1816,8 @@ RESCANNERS = {
     "empty-trash": lambda key, cfg, sim, env, now: _general().scan_trash(cfg),
     "docker:": lambda key, cfg, sim, env, now: _general().scan_docker(cfg, env),
     "browser:": lambda key, cfg, sim, env, now: _browsers().rescan(key, cfg, env),
+    "hfmodel:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
+    "modelfile:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
     # A package's gate reads `info` only: a slow `cleanup -n` must not refuse every package.
     "tool:": lambda key, cfg, sim, env, now: _tools().scan_tools(cfg, env),
     "brew:pkg:": lambda key, cfg, sim, env, now: _brew().scan_brew(cfg, env, [], sizes=False,
@@ -1875,6 +1889,9 @@ def validate_trash(it: Item, cfg: Config, env: Env, now: float,
         seen = tuple(it.meta.get(k) for k in ("st_ino", "st_size", "st_mtime"))
         if None in seen or seen != (st.st_ino, st.st_size, st.st_mtime):
             raise UnsafeTarget(SITUATION_CHANGED)
+        return
+    if it.key.startswith("modelfile:"):
+        _models().validate_file(it, cfg)
         return
     if it.key.startswith("archive:"):
         root = cfg.p("Library/Developer/Xcode/Archives")
@@ -1972,8 +1989,10 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # An app that is still there but no longer listed (running apps unreadable, or now
         # kept): the situation changed, it isn't gone.
         # A download that went cloud-only after the scan is the same case.
-        # So is a browser row whose running apps can't be listed now.
-        if (it.key.startswith(("app:", "download:", "browser:")) and it.path
+        # So is a browser row whose running apps can't be listed now, and a model that is
+        # still there but no longer qualifies (shrunk, moved out of reach).
+        if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:"))
+                and it.path
                 and os.path.lexists(it.path)):
             raise UnsafeTarget(SITUATION_CHANGED)
         raise UnsafeTarget(f"{it.label} is gone")

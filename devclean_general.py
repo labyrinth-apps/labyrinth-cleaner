@@ -259,16 +259,17 @@ def scan_app_caches(cfg: core.Config, env: core.Env, warnings: Optional[list] = 
 
 UNKNOWN_TOOL_CACHE_WARNING = "A tool may use this cache."
 UNKNOWN_TOOL_CACHE_COST = ("NO COST", "Depends on the tool that made it.")
-HF_DOWNLOAD_DIRS = ("hub", "datasets", "xet")
+# hub is not here: each of its entries is its own row (devclean_models), never hub whole.
+HF_DOWNLOAD_DIRS = ("datasets", "xet")
 # uv belongs to its own item (a tool command), devclean is this app's own folder.
 DOT_CACHE_SKIP = frozenset({"devclean", "uv"})   # compared casefolded
 # name -> (label, tier, cost tag or None for "<size> DL", cost text)
 DOT_CACHE_KNOWN = {
     "puppeteer": ("Puppeteer browsers", SAFE, "~1 MIN",
                   "Puppeteer downloads its browser again on the next run."),
-    "huggingface": ("Hugging Face models", CAUTION, None,
-                    "Downloaded AI models. Scripts that use them download them again, which can "
-                    "take a long time. Your huggingface-cli login is kept."),
+    "huggingface": ("Hugging Face download cache", CAUTION, None,
+                    "Downloaded datasets and transfer files. Scripts that use them download them "
+                    "again, which can take a long time. Your huggingface-cli login is kept."),
     "torch": ("PyTorch models", CAUTION, None,
               "Downloaded AI models. Scripts that use them download them again, which can "
               "take a long time."),
@@ -278,7 +279,8 @@ DOT_CACHE_KNOWN = {
 
 def scan_dot_cache(cfg: core.Config, env: core.Env, warnings: Optional[list] = None) -> list:
     """One item per folder of ~/.cache. Known tools get a label and a cost; unknown folders are
-    "Check first". Hugging Face is only ever its download folders (the login token stays).
+    "Check first". Hugging Face is only ever its datasets and xet folders (the login token
+    stays; the models in hub are rows of their own).
     Nothing is offered through a symlinked ~/.cache or a symlinked child."""
     root = cfg.p(".cache")
     if not os.path.isdir(root) or os.path.islink(root):

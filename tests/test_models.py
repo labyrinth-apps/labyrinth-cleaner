@@ -1,6 +1,7 @@
 """Forgotten AI models: Hugging Face entries and large model files. Fixture homes in temp
 dirs only: never the real ~/.cache or real project folders."""
 
+import dataclasses
 import os
 import shutil
 import sys
@@ -199,6 +200,295 @@ class FinderTests(ModelsBase):
         self.assertIn(hf_dir, calls)
         self.assertIn(self.projects, calls)
         self.assertFalse([c for c in calls if "node_modules" in c.split(os.sep)])
+
+
+class WiringTests(ModelsBase):
+    """The full scan, the delete check (validate_item / validate_path / validate_trash) and
+    the one-path rescan."""
+
+    def full_scan(self, cfg=None):
+        return core.scan(cfg or self.cfg, core.NoSimctl(), xcode_check=lambda: False,
+                         env=self.env)
+
+    def by_key(self, res):
+        return {i.key: i for i in res.items}
+
+    def project_entry(self, nbytes=11 * MB):
+        return hf_entry(os.path.join(self.art, "hf", "hub"), FLUX, nbytes)
+
+    def hub_entry(self, name="models--a--b", nbytes=11 * MB):
+        return hf_entry(os.path.join(self.home, ".cache", "huggingface", "hub"), name, nbytes)
+
+    def outside_dir(self):
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        return d
+
+    def test_scan_includes_models_unticked(self):
+        self.project_entry()
+        self.hub_entry()
+        d = self.by_key(self.full_scan())
+        for key in ("hfmodel:Documents/Projects/art/hf/hub/" + FLUX,
+                    "hfmodel:.cache/huggingface/hub/models--a--b"):
+            it = d[key]
+            self.assertTrue(it.offerable, key)
+            self.assertIs(it.preselect, False, key)
+            self.assertNotEqual(it.tier, core.PROTECTED, key)
+            self.assertEqual((it.tier, it.kind, it.category), (core.CAUTION, "path", models.CATEGORY))
+        # The hub entry is its own row: the leftover row has nothing left to delete.
+        self.assertNotIn("dotcache:huggingface", d)
+
+    def test_scan_includes_model_file_unticked(self):
+        f = sparse(os.path.join(self.art, "w.gguf"), 600 * MB)
+        it = self.by_key(self.full_scan())["modelfile:Documents/Projects/art/w.gguf"]
+        self.assertEqual((it.path, it.tier, it.kind, it.preselect), (f, core.REVIEW, "trash", False))
+        self.assertEqual(it.size, 600 * MB)
+
+    def test_validate_item_accepts_fresh_hf_entry(self):
+        self.project_entry()
+        self.hub_entry()
+        d = self.by_key(self.full_scan())
+        for key in ("hfmodel:Documents/Projects/art/hf/hub/" + FLUX,
+                    "hfmodel:.cache/huggingface/hub/models--a--b"):
+            core.validate_item(d[key], self.cfg, env=self.env)
+
+    def test_execute_deletes_hf_entry_in_fixture(self):
+        entry = self.project_entry()
+        locks = os.path.join(self.art, "hf", "hub", ".locks")
+        write(os.path.join(locks, FLUX, "x.lock"), "")
+        it = self.by_key(self.full_scan())["hfmodel:Documents/Projects/art/hf/hub/" + FLUX]
+        ok, msg = core.execute_item(it, self.cfg, runner=core.fixture_runner, env=self.env)
+        self.assertTrue(ok, msg)
+        self.assertFalse(os.path.exists(entry))
+        self.assertTrue(os.path.isdir(locks))
+
+    def test_execute_deletes_hub_entry_keeps_login(self):
+        entry = self.hub_entry()
+        hf = os.path.join(self.home, ".cache", "huggingface")
+        write(os.path.join(hf, "token"), "hf_secret")
+        write(os.path.join(hf, "hub", ".locks", "models--a--b", "x.lock"), "")
+        it = self.by_key(self.full_scan())["hfmodel:.cache/huggingface/hub/models--a--b"]
+        ok, msg = core.execute_item(it, self.cfg, runner=core.fixture_runner, env=self.env)
+        self.assertTrue(ok, msg)
+        self.assertFalse(os.path.exists(entry))
+        self.assertTrue(os.path.isfile(os.path.join(hf, "token")))
+        self.assertTrue(os.path.isdir(os.path.join(hf, "hub", ".locks")))
+
+    def test_validate_path_refuses_symlinked_chain(self):
+        outside = self.outside_dir()
+        hf_entry(os.path.join(outside, "hub"), FLUX, 11 * MB)
+        os.symlink(outside, os.path.join(self.art, "link"))
+        via_link = os.path.join(self.art, "link", "hub", FLUX)
+        self.assertTrue(models.is_hf_entry(via_link))
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(via_link, self.cfg)
+        # The model module's own chain check refuses it too, not only realpath != path.
+        self.assertIsNone(models.project_chain(self.cfg, via_link))
+        self.assertFalse(models.allowed_path(via_link, self.cfg))
+        self.assertEqual(models.rescan("hfmodel:Documents/Projects/art/link/hub/" + FLUX,
+                                       self.cfg, self.env), [])
+        # A plain project folder is not an entry.
+        plain = os.path.join(self.art, "hf")
+        write(os.path.join(plain, "notes.txt"), "x")
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(plain, self.cfg)
+        self.assertFalse(models.allowed_path(plain, self.cfg))
+
+    def test_symlinked_hub_refused(self):
+        outside = self.outside_dir()
+        hf_entry(os.path.join(outside, "hub"), "models--a--b", 11 * MB)
+        hf = os.path.join(self.home, ".cache", "huggingface")
+        os.makedirs(hf)
+        os.symlink(os.path.join(outside, "hub"), os.path.join(hf, "hub"))
+        path = os.path.join(hf, "hub", "models--a--b")
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(path, self.cfg)
+        self.assertFalse(models.allowed_path(path, self.cfg))
+        self.assertEqual(models.rescan("hfmodel:.cache/huggingface/hub/models--a--b",
+                                       self.cfg, self.env), [])
+
+    def test_entry_directly_in_root_refused(self):
+        # A root outside ~/Documents: the rule 1 branch doesn't apply (parent is the root),
+        # so this reaches the hub rule, which must refuse it.
+        code = os.path.join(self.home, "code")
+        os.makedirs(code)
+        cfg = core.Config(home=self.home, project_roots=(code,))
+        self.assertEqual(cfg.project_roots, (code,))
+        entry = hf_entry(code, FLUX, 11 * MB)
+        self.assertEqual(models.scan_models(cfg, self.env), [])
+        self.assertIsNone(models.project_chain(cfg, entry))
+        self.assertFalse(models.allowed_path(entry, cfg))
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(entry, cfg)
+        self.assertEqual(models.rescan("hfmodel:code/" + FLUX, cfg, self.env), [])
+        # One folder down it is listed and deletable.
+        entry2 = hf_entry(os.path.join(code, "proj"), FLUX, 11 * MB)
+        self.assertEqual(core.validate_path(entry2, cfg), entry2)
+        self.assertEqual(models.project_chain(cfg, entry2), (code, "proj"))
+
+    def test_file_directly_in_root_allowed(self):
+        f = sparse(os.path.join(self.projects, "w.gguf"), 600 * MB)
+        self.assertEqual(models.project_chain(self.cfg, f), (self.projects, ""))
+        [it] = models.rescan("modelfile:Documents/Projects/w.gguf", self.cfg, self.env)
+        self.assertEqual((it.path, it.note), (f, ""))
+
+    def test_project_entry_not_in_cache_or_trash(self):
+        # A project root can't hold ~/.cache, but a path inside ~/.cache never comes from a
+        # project root, and the chain refuses ~/.Trash and ~/.cache outright.
+        for rel in (".cache/x", ".Trash/x"):
+            entry = hf_entry(os.path.join(self.home, rel), FLUX, 11 * MB)
+            self.assertIsNone(models.project_chain(self.cfg, entry), rel)
+
+    def test_modelfile_replaced_after_scan_refused(self):
+        f = sparse(os.path.join(self.art, "models", "w.safetensors"), 600 * MB)
+        it = self.by_key(self.full_scan())["modelfile:Documents/Projects/art/models/w.safetensors"]
+        os.remove(f)
+        sparse(f, 600 * MB)
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(it, self.cfg, env=self.env)
+        self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+
+    def test_modelfile_rewritten_after_scan_refused(self):
+        f = sparse(os.path.join(self.art, "models", "w.safetensors"), 600 * MB)
+        it = self.by_key(self.full_scan())["modelfile:Documents/Projects/art/models/w.safetensors"]
+        os.utime(f, (1_700_000_000, 1_700_000_000))
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(it, self.cfg, env=self.env)
+        self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+
+    def test_modelfile_validates_and_trash_gate_passes(self):
+        sparse(os.path.join(self.art, "models", "w.safetensors"), 600 * MB)
+        it = self.by_key(self.full_scan())["modelfile:Documents/Projects/art/models/w.safetensors"]
+        core.validate_item(it, self.cfg, env=self.env)
+        core.validate_trash(it, self.cfg, self.env, 0)
+        models.validate_file(it, self.cfg)
+
+    def test_validate_file_refusals(self):
+        f = sparse(os.path.join(self.art, "models", "w.safetensors"), 600 * MB)
+        it = self.by_key(self.full_scan())["modelfile:Documents/Projects/art/models/w.safetensors"]
+        # A forged item pointing elsewhere: not the file its key names.
+        other = sparse(os.path.join(self.art, "other.gguf"), 600 * MB)
+        forged = dataclasses.replace(it, path=other)
+        with self.assertRaises(core.UnsafeTarget):
+            models.validate_file(forged, self.cfg)
+        # A file that isn't a model or isn't big enough, even with matching meta.
+        for name, size in (("w.bin", 600 * MB), ("small.gguf", models.MODEL_FILE_MIN_SIZE)):
+            p = sparse(os.path.join(self.art, name), size)
+            st = os.lstat(p)
+            fake = dataclasses.replace(it, path=p, key="modelfile:" + os.path.relpath(p, self.home),
+                                       meta={"st_ino": st.st_ino, "st_size": st.st_size,
+                                             "st_mtime": st.st_mtime})
+            with self.assertRaises(core.UnsafeTarget, msg=name):
+                models.validate_file(fake, self.cfg)
+        # Gone: refused.
+        os.remove(f)
+        with self.assertRaises(core.UnsafeTarget):
+            models.validate_file(it, self.cfg)
+
+    def test_modelfile_finder_trash_refused(self):
+        sparse(os.path.join(self.art, "w.gguf"), 600 * MB)
+        it = self.by_key(self.full_scan())["modelfile:Documents/Projects/art/w.gguf"]
+        it.kind = "finder-trash"
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_trash(it, self.cfg, self.env, 0)
+
+    def test_hf_entry_shrunk_below_floor_is_situation_changed(self):
+        entry = self.project_entry()
+        it = self.by_key(self.full_scan())["hfmodel:Documents/Projects/art/hf/hub/" + FLUX]
+        blob = os.path.join(entry, "blobs", "0123456789abcdef")
+        os.remove(blob)
+        with open(blob, "wb") as f:
+            f.write(b"x" * 1024)
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(it, self.cfg, env=self.env)
+        self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+
+    def test_hf_entry_gone_is_gone(self):
+        entry = self.project_entry()
+        it = self.by_key(self.full_scan())["hfmodel:Documents/Projects/art/hf/hub/" + FLUX]
+        shutil.rmtree(entry)
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(it, self.cfg, env=self.env)
+        self.assertIn("gone", str(cm.exception))
+
+    def test_rescan_rejects_pruned_and_deep_paths(self):
+        hf_entry(os.path.join(self.art, "node_modules", "x"), "models--a--b", 11 * MB)
+        self.assertEqual(models.rescan("hfmodel:Documents/Projects/art/node_modules/x/models--a--b",
+                                       self.cfg, self.env), [])
+        # Parent at depth MAX_PROJECT_DEPTH is walked; one deeper is not.
+        ok_parent = os.path.join(self.projects, *["d"] * core.MAX_PROJECT_DEPTH)
+        deep_parent = os.path.join(ok_parent, "e")
+        hf_entry(ok_parent, "models--ok--x", 11 * MB)
+        hf_entry(deep_parent, "models--deep--x", 11 * MB)
+        listed = self.keys(self.scan(), "hfmodel:")
+        ok_key = "hfmodel:" + os.path.relpath(os.path.join(ok_parent, "models--ok--x"), self.home)
+        deep_key = "hfmodel:" + os.path.relpath(os.path.join(deep_parent, "models--deep--x"),
+                                                self.home)
+        self.assertEqual(listed, [ok_key])
+        self.assertEqual([i.key for i in models.rescan(ok_key, self.cfg, self.env)], [ok_key])
+        self.assertEqual(models.rescan(deep_key, self.cfg, self.env), [])
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(os.path.join(deep_parent, "models--deep--x"), self.cfg)
+
+    def test_case_variant_of_pruned_folder_refused(self):
+        # The data volume is case-insensitive: Node_Modules opens node_modules, which the
+        # walk prunes. The gate must not reach through it with another spelling.
+        hf_entry(os.path.join(self.art, "node_modules", "x"), "models--a--b", 11 * MB)
+        sparse(os.path.join(self.art, "node_modules", "w.gguf"), 600 * MB)
+        variant = os.path.join(self.art, "Node_Modules", "x", "models--a--b")
+        self.assertEqual(models.rescan("hfmodel:" + os.path.relpath(variant, self.home),
+                                       self.cfg, self.env), [])
+        self.assertIsNone(models.project_chain(self.cfg, variant))
+        self.assertEqual(models.rescan("modelfile:Documents/Projects/art/Node_Modules/w.gguf",
+                                       self.cfg, self.env), [])
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(variant, self.cfg)
+        self.assertEqual(self.scan(), [])
+
+    def test_rescan_rejects_inside_entry_and_bad_keys(self):
+        entry = self.project_entry()
+        inner = sparse(os.path.join(entry, "blobs", "w.safetensors"), 600 * MB)
+        key = "modelfile:" + os.path.relpath(inner, self.home)
+        self.assertEqual(models.rescan(key, self.cfg, self.env), [])
+        nested = hf_entry(os.path.join(entry, "blobs"), "models--n--x", 11 * MB)
+        self.assertIsNone(models.project_chain(self.cfg, nested))
+        for key in ("hfmodel:Documents/Projects/art/../art/hf/hub/" + FLUX,
+                    "hfmodel:" + entry,                     # absolute: join drops home
+                    "hfmodel:", "modelfile:", "other:Documents/Projects/art/hf/hub/" + FLUX,
+                    # the right path under the wrong kind
+                    "modelfile:Documents/Projects/art/hf/hub/" + FLUX):
+            self.assertEqual(models.rescan(key, self.cfg, self.env), [], key)
+        self.assertEqual(len(models.rescan("hfmodel:Documents/Projects/art/hf/hub/" + FLUX,
+                                           self.cfg, self.env)), 1)
+
+    def test_rescan_of_hub_entry(self):
+        entry = self.hub_entry()
+        [it] = models.rescan("hfmodel:.cache/huggingface/hub/models--a--b", self.cfg, self.env)
+        self.assertEqual((it.path, it.note), (entry, models.HF_CACHE_WHERE))
+
+    def test_overlapping_roots_gate_and_rescan(self):
+        entry = self.project_entry()
+        cfg = core.Config(home=self.home, project_roots=(self.projects, self.art))
+        d = self.by_key(self.full_scan(cfg))
+        key = "hfmodel:Documents/Projects/art/hf/hub/" + FLUX
+        self.assertTrue(d[key].offerable)
+        core.validate_item(d[key], cfg, env=self.env)
+        self.assertEqual(models.project_chain(cfg, entry), (self.projects, "art"))
+
+    def test_nested_root_entry_directly_in_inner_root_fails_closed(self):
+        # Roots Projects and Projects/art: an entry directly in art is reachable from the
+        # outer root, so the walk lists it. But validate_path's rule 1 skips any path whose
+        # parent is a root, and ~/Documents is refused after it, so the scan's gate turns
+        # the row into a refused one (as it does for build folders of a project that is
+        # itself a root). It fails closed: never deleted.
+        entry = hf_entry(self.art, FLUX, 11 * MB)
+        cfg = core.Config(home=self.home, project_roots=(self.projects, self.art))
+        self.assertEqual(models.project_chain(cfg, entry), (self.projects, "art"))
+        it = self.by_key(self.full_scan(cfg))["hfmodel:Documents/Projects/art/" + FLUX]
+        self.assertEqual((it.tier, it.kind), (core.PROTECTED, "info"))
+        self.assertIn("refused by safety gate", it.note)
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(entry, cfg)
 
 
 if __name__ == "__main__":
