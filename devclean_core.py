@@ -1989,9 +1989,11 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # An app that is still there but no longer listed (running apps unreadable, or now
         # kept): the situation changed, it isn't gone.
         # A download that went cloud-only after the scan is the same case.
-        # So is a browser row whose running apps can't be listed now, and a model that is
-        # still there but no longer qualifies (shrunk, moved out of reach).
-        if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:"))
+        # So is a browser row whose running apps can't be listed now, a model that is
+        # still there but no longer qualifies (shrunk, moved out of reach), and a ~/.cache
+        # row no longer offered (an old Hugging Face selection whose only folder was hub).
+        if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:",
+                               "dotcache:"))
                 and it.path
                 and os.path.lexists(it.path)):
             raise UnsafeTarget(SITUATION_CHANGED)

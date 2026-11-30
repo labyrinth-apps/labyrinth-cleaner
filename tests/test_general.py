@@ -646,6 +646,31 @@ class DotCacheTests(GeneralBase):
         self.assertFalse(ok)
         self.assertTrue(os.path.isdir(hub) and os.path.isdir(datasets))
 
+    def test_old_combined_hf_selection_hub_only_refused(self):
+        # The most common layout: hub is the only download folder, so the fresh scan has no
+        # leftover row at all. Every model is still there: the situation changed.
+        dc = self.dc()
+        hf = os.path.join(dc, "huggingface")
+        hub = os.path.join(hf, "hub")
+        write(os.path.join(hub, "m.bin"), "x" * 4096)
+        write(os.path.join(hf, "token"), "hf_secret")
+        old = core.Item(key="dotcache:huggingface", category="Cache", label="Hugging Face models",
+                        tier=core.CAUTION, kind="paths", path=hf, argv=["rm", "-rf", "--", hub])
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(old, self.cfg, env=core.Env.fake())
+        self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+        ok, msg = core.execute_item(old, self.cfg, runner=core.fixture_runner, env=core.Env.fake())
+        self.assertFalse(ok)
+        self.assertTrue(os.path.isfile(os.path.join(hub, "m.bin")))
+
+    def test_dot_cache_row_really_gone_says_gone(self):
+        write(os.path.join(self.dc(), "puppeteer", "f"), "x")
+        it = self.by_key(self.scan())["dotcache:puppeteer"]
+        shutil.rmtree(it.path)
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(it, self.cfg, env=core.Env.fake())
+        self.assertIn("is gone", str(cm.exception))
+
     def test_dot_cache_symlinks_not_offered(self):
         dc = self.dc()
         os.makedirs(dc)
