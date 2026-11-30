@@ -539,6 +539,12 @@ def _browsers():
     return devclean_browsers
 
 
+def _models():
+    """devclean_models, imported on first use (it imports this module)."""
+    import devclean_models
+    return devclean_models
+
+
 def _real_running_apps() -> list:
     return _general().running_apps()
 
@@ -648,11 +654,15 @@ def pick_simctl(simctl_fixture: Optional[str], no_simulators: bool,
 
 # ---------------------------------------------------------------- projects
 
-def find_projects(root: str, warnings: Optional[list] = None):
+def find_projects(root: str, warnings: Optional[list] = None, visit: Optional[Callable] = None):
     """Yield (dir, has_pubspec, has_package_json) for every project dir under root.
 
     Folders that can't be read (macOS privacy protection, chmod) are reported
     in `warnings` instead of being skipped silently.
+
+    `visit(dirpath, dirnames, filenames)` is called for every folder walked, after the
+    pruned and symlinked folders are dropped and before the depth cut; it may remove
+    names from `dirnames` so the walk doesn't descend into them.
     """
     if not os.path.isdir(root):
         return
@@ -668,6 +678,8 @@ def find_projects(root: str, warnings: Optional[list] = None):
         depth = dirpath.count(os.sep) - base_depth
         dirnames[:] = [d for d in dirnames
                        if d not in PRUNE_DIRS and not os.path.islink(os.path.join(dirpath, d))]
+        if visit is not None:
+            visit(dirpath, dirnames, filenames)
         if depth >= MAX_PROJECT_DEPTH:
             dirnames[:] = []
         pub, pkg = "pubspec.yaml" in filenames, "package.json" in filenames
@@ -675,10 +687,14 @@ def find_projects(root: str, warnings: Optional[list] = None):
             yield dirpath, pub, pkg
 
 
-def scan_projects(cfg: Config, warnings: Optional[list] = None) -> list:
+def scan_projects(cfg: Config, warnings: Optional[list] = None,
+                  visit: Optional[Callable] = None) -> list:
+    """Build-folder items of every project under the roots. `visit(root, dirpath, dirnames,
+    filenames)`, when given, sees every folder of the same walk (see find_projects)."""
     items, seen = [], set()
     for root in cfg.project_roots:
-        for d, pub, pkg in find_projects(root, warnings):
+        v = (lambda dp, dn, fn, root=root: visit(root, dp, dn, fn)) if visit else None
+        for d, pub, pkg in find_projects(root, warnings, v):
             real = os.path.realpath(d)
             if real in seen:
                 continue
