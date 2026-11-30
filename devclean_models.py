@@ -21,6 +21,7 @@ Imports devclean_core at load; the core imports this module only on first use.
 import os
 import re
 import stat
+import time
 from typing import Optional
 
 import devclean_core as core
@@ -206,6 +207,32 @@ def scan_models(cfg, env, warnings: Optional[list] = None) -> list:
     finder = Finder(cfg, env)
     core.scan_projects(cfg, warnings, visit=finder.visit)
     return finder.items + scan_cache_hub(cfg, env, finder.seen)
+
+
+# ---------------------------------------------------------------- cost and restore text
+
+HF_COST = "Downloaded again the next time something uses it, which can take a long time."
+HF_RESTORE = "Downloaded again the next time something uses it."
+FILE_COST = "Moved to the Trash. You can Put Back."
+
+
+def age_sentence(it: Item) -> str:
+    """"Last used YYYY-MM-DD." or "Downloaded YYYY-MM-DD." (local time); "" without a date."""
+    if not it.mtime or it.meta.get("age_from") not in ("used", "downloaded"):
+        return ""
+    when = time.strftime("%Y-%m-%d", time.localtime(it.mtime))
+    return ("Last used " if it.meta["age_from"] == "used" else "Downloaded ") + when + "."
+
+
+def cost(it: Item) -> tuple:
+    """(tag, text) for an offered model row."""
+    if it.kind == "trash":
+        return "TRASH", f"{FILE_COST} {age_sentence(it)}".strip()
+    return f"{core.human(it.size)} DL", f"{HF_COST} {age_sentence(it)}".strip()
+
+
+def restore(it: Item) -> str:
+    return core.DOWNLOAD_RESTORE if it.kind == "trash" else HF_RESTORE
 
 
 # ---------------------------------------------------------------- gate and rescan

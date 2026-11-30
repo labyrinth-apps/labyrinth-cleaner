@@ -14,7 +14,7 @@
     --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;
     --safe:#97b48a; --time:#cbb26a; --check:#d98772; --review:#93a9c6; --kept:#8f887b;
     --sim:#a996bd; --android:#a9c08f; --xcode:#9aa0c9; --node:#cbb26a; --cache:#7fa58e; --sys:#3a3631;
-    --appcache:#b3b56f; --docker:#82aeac; --downloads:#c99aa0; --trash:#cc9470; --apps:#b9a58a; --brew:#bf8f4a; --browsers:#6fa3c4;
+    --appcache:#b3b56f; --docker:#82aeac; --downloads:#c99aa0; --trash:#cc9470; --apps:#b9a58a; --brew:#bf8f4a; --browsers:#6fa3c4; --models:#8f78e0;
     --grain:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .93 0 0 0 0 .9 0 0 0 0 .85 0 0 0 .055 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
   }
   *{box-sizing:border-box}
@@ -610,10 +610,10 @@ const GROUPS = [
 ];
 const GROUP = Object.fromEntries(GROUPS.map(g => [g.id, g]));
 const SEG_COLOR = { sim: "var(--sim)", android: "var(--android)", xcode: "var(--xcode)", web: "var(--node)", caches: "var(--cache)",
-  appcache: "var(--appcache)", browsers: "var(--browsers)", docker: "var(--docker)", downloads: "var(--downloads)", trash: "var(--trash)", apps: "var(--apps)", homebrew: "var(--brew)", other: "var(--sys)", free: "transparent" };
+  appcache: "var(--appcache)", browsers: "var(--browsers)", models: "var(--models)", docker: "var(--docker)", downloads: "var(--downloads)", trash: "var(--trash)", apps: "var(--apps)", homebrew: "var(--brew)", other: "var(--sys)", free: "transparent" };
 // Two-letter marks, like the symbols in a map's key.
 const ICON = { Flutter: "Fl", Web: "Js", Cache: "Ca", Gradle: "Gr", DeviceSupport: "Ds", Android: "An", Simulator: "Si", Protected: "Pr",
-  "App cache": "Ap", Logs: "Lg", Trash: "Tr", "iOS backups": "Bk", Docker: "Dk", Downloads: "Dl", "Xcode Archives": "Xa", Applications: "Ax", Homebrew: "Hb", Browser: "Br" };
+  "App cache": "Ap", Logs: "Lg", Trash: "Tr", "iOS backups": "Bk", Docker: "Dk", Downloads: "Dl", "Xcode Archives": "Xa", Applications: "Ax", Homebrew: "Hb", Browser: "Br", "AI models": "Ai" };
 // The native app (plan 2) injects this bridge; a plain browser doesn't have it.
 const BRIDGE = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.labyrinth) || null;
 // How to get going again after the server stops: the app restarts it on relaunch, a browser

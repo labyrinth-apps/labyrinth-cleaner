@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -493,3 +494,32 @@ class WiringTests(ModelsBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CostTests(unittest.TestCase):
+    TS = time.mktime((2026, 8, 1, 12, 0, 0, 0, 0, -1))
+
+    def item(self, kind, age_from, mtime):
+        key = "hfmodel:x/models--a--b" if kind == "path" else "modelfile:x/w.gguf"
+        return core.Item(key=key, category=models.CATEGORY, label="a/b",
+                         tier=core.CAUTION if kind == "path" else core.REVIEW, kind=kind,
+                         path="/h/x", size=123 * MB, mtime=mtime, meta={"age_from": age_from})
+
+    def test_cost_and_restore_text(self):
+        hf = self.item("path", "downloaded", self.TS)
+        self.assertEqual(core.cost_for(hf), (
+            f"{core.human(hf.size)} DL",
+            "Downloaded again the next time something uses it, which can take a long time. "
+            "Downloaded 2026-08-01."))
+        self.assertEqual(core.explain_for(hf, "/h")[1],
+                         "Downloaded again the next time something uses it.")
+        f = self.item("trash", "used", self.TS)
+        self.assertEqual(core.cost_for(f),
+                         ("TRASH", "Moved to the Trash. You can Put Back. Last used 2026-08-01."))
+        self.assertEqual(core.explain_for(f, "/h")[1], core.DOWNLOAD_RESTORE)
+
+    def test_no_age_sentence_without_a_date(self):
+        for mt, af in ((None, "used"), (0, None), (self.TS, None)):
+            self.assertEqual(models.age_sentence(self.item("trash", af, mt)), "")
+        self.assertEqual(core.cost_for(self.item("trash", None, None)),
+                         ("TRASH", "Moved to the Trash. You can Put Back."))

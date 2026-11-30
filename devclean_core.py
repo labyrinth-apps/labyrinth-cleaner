@@ -1356,6 +1356,8 @@ def cost_for(it: Item) -> tuple:
         return "~1 MIN", "Deletes its installed apps and data. Xcode can create a fresh one."
     if it.key.startswith("app:"):
         return "TRASH", it.note              # the row says why the app is listed
+    if it.category == _models().CATEGORY:
+        return _models().cost(it)
     if it.kind in ("trash", "finder-trash"):
         return "TRASH", "Moved to the Trash. You can Put Back."
     if it.category == "Browser":
@@ -1402,7 +1404,7 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
     else:
         deletes = tilde(it.path, home) if it.kind in ("path", "trash", "finder-trash") else (it.command or "")
     if it.kind in ("trash", "finder-trash"):
-        restore = (DOWNLOAD_RESTORE if it.key.startswith(("download:", "app:"))
+        restore = (DOWNLOAD_RESTORE if it.key.startswith(("download:", "app:", "modelfile:"))
                    else TRASH_RESTORE)
     elif it.kind == "runtime":
         restore = "Re-download the runtime in Xcode › Settings › Components."
@@ -1414,6 +1416,8 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         restore = RESTORE_FIXED[it.key]
     elif it.key.startswith("dotcache:") and it.meta.get("dot_unknown"):
         restore = "Depends on the tool that made it."
+    elif it.category == _models().CATEGORY:
+        restore = _models().restore(it)
     elif it.category == "Cache":          # the fixed download caches
         restore = "Downloaded again on demand."
     elif it.category == "Flutter" or it.key.endswith("/.next"):

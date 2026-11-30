@@ -24,6 +24,7 @@ SEGMENTS = [
     ("caches", "Caches & builds"),
     ("appcache", "App caches"),
     ("browsers", "Browsers"),
+    ("models", "AI models"),
     ("docker", "Docker"),
     ("downloads", "Downloads (reviewable)"),
     ("trash", "Trash"),
@@ -32,9 +33,9 @@ SEGMENTS = [
     ("other", "System, apps & other files"),
     ("free", "Free"),
 ]
-MEASURED = ("sim", "android", "xcode", "web", "caches", "appcache", "browsers", "docker", "downloads", "trash", "apps", "homebrew")
+MEASURED = ("sim", "android", "xcode", "web", "caches", "appcache", "browsers", "models", "docker", "downloads", "trash", "apps", "homebrew")
 # Segments sized from their scan items (Android is sized from extras only).
-ITEM_SIZED = ("sim", "xcode", "web", "caches", "appcache", "browsers", "docker", "downloads", "trash")
+ITEM_SIZED = ("sim", "xcode", "web", "caches", "appcache", "browsers", "models", "docker", "downloads", "trash")
 SMALL_BYTES = 20 * 1024 * 1024
 ARTIFACT_ORDER = {name: i for i, name in enumerate(core.FLUTTER_ARTIFACTS + core.WEB_ARTIFACTS)}
 
@@ -44,6 +45,8 @@ def _artifact_index(it: core.Item) -> int:
 
 
 def segment_of(it: core.Item) -> str:
+    if it.category == "AI models":
+        return "models"
     if it.category == "Applications":
         return "apps"
     if it.category == "Homebrew":

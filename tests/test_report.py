@@ -20,6 +20,35 @@ from test_devclean import cfg_for, fixture_sim, make_home  # noqa: E402
 ZERO = dict.fromkeys(["sim_devices", "android_sdk", "android_avd", "gradle_modules"], 0)
 
 
+class ModelsSegmentTests(unittest.TestCase):
+    def items(self):
+        hf = core.Item(key="hfmodel:Documents/Projects/art/hub/models--a--b", category="AI models",
+                       label="a/b", tier=core.CAUTION, kind="path", size=3 * 1024 ** 3,
+                       project="art", path="/h/Documents/Projects/art/hub/models--a--b",
+                       meta={"project_dir": "Documents/Projects/art"})
+        f = core.Item(key="modelfile:Documents/Projects/art/w.gguf", category="AI models",
+                      label="w.gguf", tier=core.REVIEW, kind="trash", size=2 * 1024 ** 3,
+                      project="art", path="/h/Documents/Projects/art/w.gguf",
+                      meta={"project_dir": "Documents/Projects/art"})
+        return hf, f
+
+    def test_models_segment(self):
+        hf, f = self.items()
+        self.assertEqual((rep.segment_of(hf), rep.segment_of(f)), ("models", "models"))
+        ids = [s for s, _ in rep.SEGMENTS]
+        self.assertEqual(ids[ids.index("browsers") + 1], "models")
+        res = core.ScanResult(items=[hf, f], warnings=[], total_bytes=100 * 1024 ** 3,
+                             free_bytes=50 * 1024 ** 3, xcode_running=False)
+        seg = {s["id"]: s for s in rep.disk_map(res, dict.fromkeys(ZERO, 0))}
+        self.assertEqual(seg["models"]["bytes"], hf.size + f.size)
+        self.assertEqual(seg["caches"]["bytes"], 0)
+
+    def test_model_rows_are_separate(self):
+        rows = rep.build_rows(list(self.items()), "/h")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({r["segment"] for r in rows}, {"models"})
+
+
 class ReportTests(unittest.TestCase):
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="devclean-test-"))
@@ -303,7 +332,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rep.SEGMENTS, [
             ("sim", "Simulators"), ("android", "Android"), ("xcode", "Xcode"),
             ("web", "node_modules"), ("caches", "Caches & builds"), ("appcache", "App caches"),
-            ("browsers", "Browsers"), ("docker", "Docker"), ("downloads", "Downloads (reviewable)"), ("trash", "Trash"),
+            ("browsers", "Browsers"), ("models", "AI models"),
+            ("docker", "Docker"), ("downloads", "Downloads (reviewable)"), ("trash", "Trash"),
             ("apps", "Applications"), ("homebrew", "Homebrew"),
             ("other", "System, apps & other files"), ("free", "Free")])
         h = self.home
