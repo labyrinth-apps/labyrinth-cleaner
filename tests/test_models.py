@@ -4,10 +4,12 @@ dirs only: never the real ~/.cache or real project folders."""
 import dataclasses
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -16,6 +18,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import devclean_core as core  # noqa: E402
 import devclean_models as models  # noqa: E402
 from test_devclean import cfg_for, write  # noqa: E402
+from test_general import _with_flags  # noqa: E402
 
 MB = 1024 ** 2
 FLUX = "models--black-forest-labs--flux-3-image-klein"
@@ -476,24 +479,106 @@ class WiringTests(ModelsBase):
         core.validate_item(d[key], cfg, env=self.env)
         self.assertEqual(models.project_chain(cfg, entry), (self.projects, "art"))
 
-    def test_nested_root_entry_directly_in_inner_root_fails_closed(self):
+    def test_nested_root_entry_directly_in_inner_root_not_listed(self):
         # Roots Projects and Projects/art: an entry directly in art is reachable from the
-        # outer root, so the walk lists it. But validate_path's rule 1 skips any path whose
-        # parent is a root, and ~/Documents is refused after it, so the scan's gate turns
-        # the row into a refused one (as it does for build folders of a project that is
-        # itself a root). It fails closed: never deleted.
+        # outer root, but it sits directly in a root (the inner one), so it is never listed
+        # and never deletable, under ~/Documents or not.
         entry = hf_entry(self.art, FLUX, 11 * MB)
         cfg = core.Config(home=self.home, project_roots=(self.projects, self.art))
-        self.assertEqual(models.project_chain(cfg, entry), (self.projects, "art"))
-        it = self.by_key(self.full_scan(cfg))["hfmodel:Documents/Projects/art/" + FLUX]
-        self.assertEqual((it.tier, it.kind), (core.PROTECTED, "info"))
-        self.assertIn("refused by safety gate", it.note)
+        self.assertEqual(self.scan(cfg=cfg), [])
+        self.assertNotIn("hfmodel:Documents/Projects/art/" + FLUX, self.by_key(self.full_scan(cfg)))
+        self.assertFalse(models.allowed_path(entry, cfg))
+        self.assertEqual(models.rescan("hfmodel:Documents/Projects/art/" + FLUX, cfg, self.env), [])
         with self.assertRaises(core.UnsafeTarget):
             core.validate_path(entry, cfg)
 
+    def test_nested_root_outside_documents_same_rule(self):
+        # The same nesting outside ~/Documents, where validate_path's ~/Documents refusal
+        # doesn't apply: still not listed, not rescanned, not deletable.
+        code = os.path.join(self.home, "code")
+        inner = os.path.join(code, "art")
+        os.makedirs(inner)
+        cfg = core.Config(home=self.home, project_roots=(code, inner))
+        self.assertEqual(cfg.project_roots, (code, inner))
+        entry = hf_entry(inner, FLUX, 11 * MB)
+        key = "hfmodel:code/art/" + FLUX
+        self.assertEqual(models.scan_models(cfg, self.env), [])
+        self.assertNotIn(key, self.by_key(self.full_scan(cfg)))
+        self.assertFalse(models.allowed_path(entry, cfg))
+        self.assertEqual(models.rescan(key, cfg, self.env), [])
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(entry, cfg)
+        # With only the outer root, the same entry is one folder down: listed and deletable.
+        outer = core.Config(home=self.home, project_roots=(code,))
+        self.assertEqual(self.keys(models.scan_models(outer, self.env), "hfmodel:"), [key])
+        self.assertEqual(core.validate_path(entry, outer), entry)
 
-if __name__ == "__main__":
-    unittest.main()
+    # ---- an entry that changed after the scan (spec: "Rescan before delete")
+
+    def test_hf_entry_gained_blob_after_scan_is_situation_changed(self):
+        entry = self.project_entry()
+        it = self.by_key(self.full_scan())["hfmodel:Documents/Projects/art/hf/hub/" + FLUX]
+        with open(os.path.join(entry, "blobs", "fedcba9876543210"), "wb") as f:
+            f.write(b"y" * MB)
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(it, self.cfg, env=self.env)
+        self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+        ok, msg = core.execute_item(it, self.cfg, runner=core.fixture_runner, env=self.env)
+        self.assertEqual((ok, msg), (False, "REFUSED: " + core.SITUATION_CHANGED))
+        self.assertTrue(os.path.isdir(entry))
+
+    def test_hf_entry_blob_rewritten_same_size_is_situation_changed(self):
+        entry = self.project_entry()
+        it = self.by_key(self.full_scan())["hfmodel:Documents/Projects/art/hf/hub/" + FLUX]
+        blob = os.path.join(entry, "blobs", "0123456789abcdef")
+        t = it.mtime + 3600
+        os.utime(blob, (t, t))
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(it, self.cfg, env=self.env)
+        self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+
+    def test_hf_entry_unknown_size_or_mtime_is_situation_changed(self):
+        self.project_entry()
+        it = self.by_key(self.full_scan())["hfmodel:Documents/Projects/art/hf/hub/" + FLUX]
+        core.validate_item(it, self.cfg, env=self.env)
+        for field in ("size", "mtime"):
+            with self.assertRaises(core.UnsafeTarget, msg=field) as cm:
+                core.validate_item(dataclasses.replace(it, **{field: None}), self.cfg, env=self.env)
+            self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+
+    # ---- a model file goes to the helper, path and all
+
+    def test_execute_modelfile_calls_helper_with_the_file(self):
+        f = sparse(os.path.join(self.art, "models", "w.gguf"), 600 * MB)
+        it = self.by_key(self.full_scan())["modelfile:Documents/Projects/art/models/w.gguf"]
+        tools = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tools, True)
+        rec = os.path.join(tools, "argv.txt")
+        helper = os.path.join(tools, "recording-helper")
+        with open(helper, "w") as fh:
+            fh.write(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{rec}"\n')
+        os.chmod(helper, 0o755)
+        with mock.patch.dict(os.environ, {core.TRASH_HELPER_ENV: helper}):
+            self.assertEqual(core.trash_helper(), helper)
+            ok, msg = core.execute_item(it, self.cfg, core.NoSimctl(), runner=subprocess.run,
+                                        env=self.env)
+        self.assertTrue(ok, msg)
+        with open(rec) as fh:
+            self.assertEqual(fh.read().splitlines(), ["--home", self.cfg.home, f])
+        self.assertTrue(os.path.isfile(f))   # the stub only records; nothing was moved
+
+    def test_validate_file_refuses_cloud_only_file(self):
+        f = sparse(os.path.join(self.art, "models", "w.gguf"), 600 * MB)
+        it = self.by_key(self.full_scan())["modelfile:Documents/Projects/art/models/w.gguf"]
+        models.validate_file(it, self.cfg)
+        real = os.lstat
+
+        def fake(p, *a, **k):
+            st = real(p, *a, **k)
+            return _with_flags(st, core.SF_DATALESS) if p == f else st
+        with mock.patch.object(models.os, "lstat", fake):
+            with self.assertRaisesRegex(core.UnsafeTarget, "cloud"):
+                models.validate_file(it, self.cfg)
 
 
 class CostTests(unittest.TestCase):
@@ -523,3 +608,7 @@ class CostTests(unittest.TestCase):
             self.assertEqual(models.age_sentence(self.item("trash", af, mt)), "")
         self.assertEqual(core.cost_for(self.item("trash", None, None)),
                          ("TRASH", "Moved to the Trash. You can Put Back."))
+
+
+if __name__ == "__main__":
+    unittest.main()

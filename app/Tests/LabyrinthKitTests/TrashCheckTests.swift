@@ -414,4 +414,111 @@ final class TrashCheckTests: XCTestCase {
         XCTAssertEqual(r.code, 0, r.message)
         XCTAssertTrue(fm.fileExists(atPath: p(".Trash/Tool.app")))
     }
+
+    // MARK: Model files (devclean_models: loose model files in project folders)
+
+    let overLimit: off_t = 500 * 1024 * 1024 + 1
+
+    /// A sparse file of `size` bytes (truncate: no blocks are written).
+    @discardableResult
+    func mksparse(_ rel: String, _ size: off_t) throws -> String {
+        let path = try mkfile(rel, "")
+        XCTAssertEqual(Darwin.truncate(path, size), 0)
+        return path
+    }
+
+    func testModelFileInProjectAccepted() throws {
+        let f = try mksparse("Documents/Projects/x/models/a.gguf", overLimit)
+        XCTAssertEqual(try check(f).get(), .modelFile)
+        let r = run(f)
+        XCTAssertEqual(r.code, 0, r.message)
+        XCTAssertFalse(fm.fileExists(atPath: f))
+        XCTAssertTrue(fm.fileExists(atPath: p(".Trash/a.gguf")))
+    }
+
+    func testModelFileEveryExtensionAnyCaseAccepted() throws {
+        for ext in ["safetensors", "gguf", "ggml", "ckpt", "pt", "pth", "onnx", "mlmodel",
+                    "GGUF", "SafeTensors", "Pt"] {
+            let f = try mksparse("code/proj/w.\(ext)", overLimit)
+            XCTAssertEqual(try check(f).get(), .modelFile, ext)
+            try fm.removeItem(atPath: f)
+        }
+    }
+
+    func testModelFileBinRefused() throws {
+        let f = try mksparse("Documents/Projects/x/models/a.bin", overLimit)
+        assertFailure(check(f), contains: "not a Downloads file, an Xcode archive, an application bundle or a model file")
+        assertRefused(run(f))
+        XCTAssertTrue(fm.fileExists(atPath: f))
+    }
+
+    func testModelFileAt500MBRefused() throws {
+        let f = try mksparse("Documents/Projects/x/a.gguf", 500 * 1024 * 1024)
+        assertFailure(check(f), contains: "larger than 500 MB")
+        let small = try mksparse("Documents/Projects/x/b.safetensors", 1)
+        assertFailure(check(small), contains: "larger than 500 MB")
+        assertRefused(run(f))
+        XCTAssertTrue(fm.fileExists(atPath: f))
+    }
+
+    func testModelFileInDeniedFoldersRefused() throws {
+        // Each fixture is otherwise valid (big enough, a model extension), so the refusal is the
+        // folder's. Case variants too: the data volume is case-insensitive.
+        for top in ["Library", "library", "LIBRARY", ".cache", ".CACHE", ".Cache", ".Trash", ".trash",
+                    "Desktop", "desktop", "Pictures", "Movies", "Music", ".ssh", ".SSH",
+                    "downloads", "Downloads", "applications"] {
+            let f = try mksparse("\(top)/proj/models/a.gguf", overLimit)
+            assertFailure(check(f), contains: "model files are never moved from ~/\(top)")
+            assertRefused(run(f))
+            XCTAssertTrue(fm.fileExists(atPath: f), top)
+            try fm.removeItem(atPath: p(top))
+        }
+        for rel in [".android/avd/x/a.gguf", ".Android/AVD/x/a.gguf"] {
+            let f = try mksparse(rel, overLimit)
+            assertFailure(check(f), contains: "model files are never moved from")
+            try fm.removeItem(atPath: p(String(rel.split(separator: "/")[0])))
+        }
+        // Elsewhere under .android is a model file like any other.
+        let ok = try mksparse(".android/other/a.gguf", overLimit)
+        XCTAssertEqual(try check(ok).get(), .modelFile)
+    }
+
+    func testModelFileDirectlyInHomeRefused() throws {
+        let f = try mksparse("a.gguf", overLimit)
+        assertFailure(check(f), contains: "not a Downloads file")
+    }
+
+    func testDownloadsKeepsItsOwnRule() throws {
+        // A small model file in Downloads is a Downloads file (its own rule, no size floor);
+        // a deeper one is neither.
+        let f = try mksparse("Downloads/a.gguf", 10)
+        XCTAssertEqual(try check(f).get(), .downloadsFile)
+        let deep = try mksparse("Downloads/a/b/c.gguf", overLimit)
+        assertFailure(check(deep), contains: "model files are never moved from ~/Downloads")
+    }
+
+    func testModelFileInApplicationsIsNotAnApp() throws {
+        let f = try mksparse("Applications/proj/a.gguf", overLimit)
+        assertFailure(check(f), contains: "not an application bundle")
+    }
+
+    func testModelFileSymlinkedComponentRefused() throws {
+        try mksparse("elsewhere/models/a.gguf", overLimit)
+        try mkdir("Documents/Projects")
+        try fm.createSymbolicLink(atPath: p("Documents/Projects/link"), withDestinationPath: p("elsewhere"))
+        let viaLink = p("Documents/Projects/link/models/a.gguf")
+        assertFailure(check(viaLink), contains: "symlink")
+        assertRefused(run(viaLink))
+        XCTAssertTrue(fm.fileExists(atPath: p("elsewhere/models/a.gguf")))
+        // The file itself a symlink to a big model file.
+        try fm.createSymbolicLink(atPath: p("Documents/Projects/b.gguf"),
+                                  withDestinationPath: p("elsewhere/models/a.gguf"))
+        assertFailure(check(p("Documents/Projects/b.gguf")), contains: "symlink")
+    }
+
+    func testModelFileDirectoryRefused() throws {
+        try mkdir("Documents/Projects/x/m.gguf")
+        assertFailure(check(p("Documents/Projects/x/m.gguf")), contains: "not a regular file")
+        assertRefused(run(p("Documents/Projects/x/m.gguf")))
+    }
 }

@@ -1861,6 +1861,7 @@ def validate_trash(it: Item, cfg: Config, env: Env, now: float,
 
     Downloads: a regular file (no symlink) inside ~/Downloads, at most two levels deep,
     with the inode, size and mtime the scan saw.
+    Model files (`modelfile:` keys): see devclean_models.validate_file.
     Archives: a `.xcarchive` folder exactly at Archives/<date>/<name>.xcarchive.
     Applications (`app:` keys, kinds `trash` and `finder-trash`): see _validate_app.
     The rule itself was already re-applied by rescan_item with the fresh clock.
@@ -2008,6 +2009,10 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         raise UnsafeTarget(SITUATION_CHANGED)   # a warning the user never saw
     if (fresh.kind, fresh.path, fresh.argv) != (it.kind, it.path, it.argv):
         raise UnsafeTarget(SITUATION_CHANGED)
+    if it.key.startswith("hfmodel:"):
+        # A Hugging Face entry that changed since the scan (a blob added, removed or
+        # rewritten) is not the one the user saw.
+        _models().validate_entry(it, fresh)
     if it.kind in ("path", "paths"):
         _validate_paths_of(it, cfg)
         return

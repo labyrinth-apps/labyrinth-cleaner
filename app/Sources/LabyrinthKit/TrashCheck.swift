@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public enum TrashTarget: Equatable { case downloadsFile, archive, application }
+public enum TrashTarget: Equatable { case downloadsFile, archive, application, modelFile }
 public struct TrashRefusal: Error, Equatable { public let message: String }
 
 /// `realpath(3)` as a String; nil if the path does not resolve.
@@ -15,11 +15,11 @@ private let slash = UInt8(ascii: "/")
 
 private func cstr(_ bytes: [UInt8]) -> [CChar] { bytes.map { CChar(bitPattern: $0) } + [0] }
 
-/// File type and owner from one lstat (never follows a symlink).
-private func lstatInfo(_ bytes: [UInt8]) -> (mode: mode_t, uid: uid_t)? {
+/// File type, owner and size from one lstat (never follows a symlink).
+private func lstatInfo(_ bytes: [UInt8]) -> (mode: mode_t, uid: uid_t, size: off_t)? {
     var st = stat()
     guard lstat(cstr(bytes), &st) == 0 else { return nil }
-    return (st.st_mode & S_IFMT, st.st_uid)
+    return (st.st_mode & S_IFMT, st.st_uid, st.st_size)
 }
 
 private func lstatMode(_ bytes: [UInt8]) -> mode_t? { lstatInfo(bytes)?.mode }
@@ -48,8 +48,43 @@ private func cleanComponents(_ bytes: [UInt8]) -> [[UInt8]]? {
 
 private func b(_ s: String) -> [UInt8] { Array(s.utf8) }
 
+/// ASCII letters lowercased, every other byte kept (APFS compares names case-insensitively).
+private func asciiLower(_ bytes: [UInt8]) -> [UInt8] {
+    bytes.map { (0x41...0x5A).contains($0) ? $0 + 0x20 : $0 }
+}
+
+/// devclean_models.MODEL_EXTS: the model file extensions, lowercase. Never `.bin`.
+let modelFileExtensions = [".safetensors", ".gguf", ".ggml", ".ckpt", ".pt", ".pth", ".onnx", ".mlmodel"]
+/// devclean_core.LARGE_MIN_SIZE: a model file must be strictly larger than this.
+let modelFileMinSize: off_t = 500 * 1024 * 1024
+
+/// First folders below home a model file never moves from, lowercase: ~/Library, ~/.cache and
+/// the home folders of devclean_core.protected_paths (Downloads files keep their own rule, Xcode
+/// Archives are in ~/Library). ~/Applications too, in any letter case: apps have their own rule.
+private let modelFileDeniedTop = ["library", ".cache", ".trash", "downloads", "desktop", "pictures",
+                                  "movies", "music", ".ssh", "applications"].map(b)
+/// protected_paths' `~/.android/avd`, lowercase.
+private let modelFileDeniedPrefix = [".android", "avd"].map(b)
+
+private func hasModelExtension(_ name: [UInt8]) -> Bool {
+    let lower = asciiLower(name)
+    return modelFileExtensions.contains { lower.count >= $0.utf8.count && lower.suffix($0.utf8.count) == b($0)[...] }
+}
+
+/// Why a model file at `rel` (components below home) is never moved, or nil.
+private func modelFileDenied(_ rel: [[UInt8]]) -> String? {
+    let lower = rel.map(asciiLower)
+    if modelFileDeniedTop.contains(lower[0]) || Array(lower.prefix(2)) == modelFileDeniedPrefix {
+        return "model files are never moved from ~/\(String(decoding: rel[0], as: UTF8.self))"
+    }
+    return nil
+}
+
 /// Mirrors devclean_core's REVIEW rules. lstat (no-follow) on every component below `home`
 /// (below `/` for the system Applications folder, which only the real home may use).
+/// Model files (devclean_models): a regular file below home, in a folder, with a model
+/// extension (ASCII case-insensitive), larger than 500 MB, never in ~/Library, ~/.cache, the
+/// Trash, Downloads or a protected folder. Checked only when no other rule's place matches.
 /// Every comparison and every syscall uses the raw bytes of `path`.
 public func checkTrashable(path: String, home: String, isRealHome: Bool,
                            uid: uid_t = getuid()) -> Result<TrashTarget, TrashRefusal> {
@@ -93,31 +128,40 @@ public func checkTrashable(path: String, home: String, isRealHome: Bool,
               rel[5].count > 0, rel[5].suffix(10) == b(".xcarchive")[...] {
         target = .archive
         wantMode = S_IFDIR
+    } else if inHome, !inSystemApps, rel.count >= 2, hasModelExtension(rel[rel.count - 1]) {
+        if let why = modelFileDenied(rel) { return refuse("\(why): \(path)") }
+        target = .modelFile
+        wantMode = S_IFREG
     } else {
-        return refuse("not a Downloads file, an Xcode archive or an application bundle: \(path)")
+        return refuse("not a Downloads file, an Xcode archive, an application bundle or a model file: \(path)")
     }
 
     // Walk the path's own bytes: the string checked is the string acted on.
     var cur = Array(pathBytes.prefix(baseParts.reduce(0) { $0 + $1.count + 1 }))
     var owner: uid_t? = nil
+    var size: off_t = 0
     for (i, comp) in rel.enumerated() {
         cur += [slash] + comp
         let shown = String(decoding: cur, as: UTF8.self)
         guard let info = lstatInfo(cur) else { return refuse("\(shown) is gone") }
         let mode = info.mode
         owner = info.uid
+        size = info.size
         if mode == S_IFLNK { return refuse("is a symlink: \(shown)") }
         if i < rel.count - 1 {
             if mode != S_IFDIR { return refuse("not a folder: \(shown)") }
         } else if mode != wantMode {
             switch target {
-            case .downloadsFile: return refuse("not a regular file: \(shown)")
+            case .downloadsFile, .modelFile: return refuse("not a regular file: \(shown)")
             case .archive: return refuse("not an .xcarchive folder: \(shown)")
             case .application: return refuse("not an application bundle: \(shown)")
             }
         }
     }
     if target == .application, owner != uid { return refuse("not owned by you: \(path)") }
+    if target == .modelFile, size <= modelFileMinSize {
+        return refuse("a model file must be larger than 500 MB: \(path)")
+    }
     // Mirrors the core's `realpath(path) != path` refusal.
     guard let real = realpathBytes(pathBytes), real == pathBytes else {
         return refuse("resolves elsewhere: \(path)")

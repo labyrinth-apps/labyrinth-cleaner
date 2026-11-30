@@ -51,6 +51,15 @@ def _where(root: str, dirpath: str) -> str:
     return "" if rel == os.curdir else rel.split(os.sep)[0]
 
 
+def _directly_in_root(cfg, path: str) -> bool:
+    """`path` sits directly in a usable project root (any of them, ignoring case). A Hugging
+    Face entry there is never listed nor deletable: with nested roots (~/Projects and
+    ~/Projects/art) an entry directly in `art` is out for both, wherever the roots are."""
+    parent = os.path.dirname(path).casefold()
+    return any(parent == r.casefold() for r in cfg.project_roots
+               if core.root_problem(cfg.home, r) is None)
+
+
 def _hub(cfg) -> Optional[str]:
     """~/.cache/huggingface/hub, or None when it or a folder on the way is missing or a
     symlink."""
@@ -167,7 +176,8 @@ class Finder:
             if not is_hf_entry(path):
                 continue
             dirnames.remove(name)   # an entry is final: never walked into
-            if not skipped and dirpath != root:
+            # Never one directly in a project root, this walk's or any other's (nested roots).
+            if not skipped and not _directly_in_root(self.cfg, path):
                 self._add(path, lambda: hf_item(self.cfg, self.env, path, where))
         if skipped:
             return
@@ -255,8 +265,8 @@ def project_chain(cfg, path: str) -> Optional[tuple]:
     Its parent is inside a usable project root (equal to the root only for a regular
     file), at most core.MAX_PROJECT_DEPTH folders below it; no folder from the root down
     to the parent is pruned (core.PRUNE_DIRS), a symlink, a Hugging Face entry or spelled
-    other than on disk; `path` itself is no symlink; and it isn't inside ~/.cache or ~/.Trash. With overlapping roots
-    the first root that reaches it wins, as in the scan."""
+    other than on disk; `path` itself is no symlink; and it isn't inside ~/.cache or
+    ~/.Trash. With overlapping roots the first root that reaches it wins, as in the scan."""
     if not path or not os.path.isabs(path) or os.path.normpath(path) != path:
         return None
     if any(core.within_ci(path, s) for s in _skip_dirs(cfg)) or os.path.islink(path):
@@ -295,13 +305,12 @@ def _in_hub(cfg, path: str) -> bool:
 def allowed_path(real: str, cfg) -> bool:
     """validate_path's rule for a Hugging Face entry (`real` is already resolved, inside
     home, and outside the protected paths): a real entry directly in ~/.cache/huggingface/hub,
-    or one the project walk reaches, never directly in a project root."""
+    or one the project walk reaches, never directly in any project root."""
     if not is_hf_entry(real):
         return False
     if _in_hub(cfg, real):
         return True
-    chain = project_chain(cfg, real)
-    return chain is not None and os.path.dirname(real) != chain[0]
+    return project_chain(cfg, real) is not None and not _directly_in_root(cfg, real)
 
 
 def rescan(key: str, cfg, env) -> list:
@@ -318,7 +327,7 @@ def rescan(key: str, cfg, env) -> list:
             it = hf_item(cfg, env, path, HF_CACHE_WHERE)
         else:
             chain = project_chain(cfg, path)
-            if chain is not None and os.path.dirname(path) != chain[0]:
+            if chain is not None and not _directly_in_root(cfg, path):
                 it = hf_item(cfg, env, path, chain[1])
     elif prefix == "modelfile":
         chain = project_chain(cfg, path)
@@ -329,9 +338,9 @@ def rescan(key: str, cfg, env) -> list:
 
 def validate_file(it: Item, cfg) -> None:
     """validate_trash's rule for a loose model file. Raises core.UnsafeTarget unless it is
-    still a regular file named by its key, with a model extension, larger than
-    MODEL_FILE_MIN_SIZE, that the project walk reaches; SITUATION_CHANGED unless it is the
-    same file the scan saw (inode, size, modification time)."""
+    still a regular, local (not cloud-only) file named by its key, with a model extension,
+    larger than MODEL_FILE_MIN_SIZE, that the project walk reaches; SITUATION_CHANGED unless
+    it is the same file the scan saw (inode, size, modification time)."""
     path = it.path
     if it.key != "modelfile:" + os.path.relpath(path, cfg.home) or it.kind != "trash":
         raise core.UnsafeTarget(f"not a model file item: {it.key}")
@@ -343,10 +352,22 @@ def validate_file(it: Item, cfg) -> None:
         raise core.UnsafeTarget(f"{path} is gone")
     if not stat.S_ISREG(st.st_mode):
         raise core.UnsafeTarget(f"not a regular file: {path}")
+    if core.is_dataless(st):
+        raise core.UnsafeTarget(f"only in the cloud now: {path}")
     if st.st_size <= MODEL_FILE_MIN_SIZE:
         raise core.UnsafeTarget(f"not a large model file: {path}")
     if project_chain(cfg, path) is None:
         raise core.UnsafeTarget(f"not in a project folder: {path}")
     seen = tuple(it.meta.get(k) for k in ("st_ino", "st_size", "st_mtime"))
     if None in seen or seen != (st.st_ino, st.st_size, st.st_mtime):
+        raise core.UnsafeTarget(core.SITUATION_CHANGED)
+
+
+def validate_entry(it: Item, fresh: Item) -> None:
+    """validate_item's rule for a Hugging Face entry: SITUATION_CHANGED unless the fresh
+    rescan measures the same size and the same last-used/modified time the scan showed (a
+    blob added, removed or rewritten since). Unknown at scan time counts as changed."""
+    if it.size is None or it.mtime is None:
+        raise core.UnsafeTarget(core.SITUATION_CHANGED)
+    if (fresh.size, fresh.mtime) != (it.size, it.mtime):
         raise core.UnsafeTarget(core.SITUATION_CHANGED)
