@@ -144,3 +144,17 @@ The user picked A ("ok"), and asked for both kinds of row: Hugging Face folders 
 - **Copy:** exact wording of row notes and of the segment's empty state, in the app's existing voice.
 - **Look:** icon and colour for the segment.
 - **atime:** whether to use it (see "Age shown on rows").
+
+## Changes after the final review (2026-11-30)
+
+1. **The Trash helper moves model files (user-approved).** The shipped helper (`labyrinth-trash`, rules in `app/Sources/LabyrinthKit/TrashCheck.swift`) accepted only Downloads files, Xcode archives and apps, so every `modelfile:` row ended "REFUSED". It gains one target, `TrashTarget.modelFile`, checked only when no application root, Downloads or Archives rule matches. It is accepted only when all of these hold:
+   - the path is below home (never the system Applications branch), with at least one folder between home and the file;
+   - the file name ends in `.safetensors`, `.gguf`, `.ggml`, `.ckpt`, `.pt`, `.pth`, `.onnx` or `.mlmodel`, compared case-insensitively on ASCII (never `.bin`);
+   - the first folder below home is not `Library`, `.cache`, `.Trash`, `Downloads`, `Applications`, nor a home folder of `protected_paths` (`Desktop`, `Pictures`, `Movies`, `Music`, `.ssh`), and the path is not under `.android/avd`, all compared case-insensitively;
+   - every component is lstat'ed with no symlink, every folder is a folder, and the leaf is a regular file;
+   - its lstat size is strictly larger than 500 MB (`core.LARGE_MIN_SIZE`);
+   - `realpath` gives the path back unchanged (as for the other targets).
+   The Python gate (`validate_file` and `project_chain`) stays the authority; the helper is a second, independent check.
+2. **A Hugging Face entry that changed since the scan is refused.** `validate_item` compares the fresh rescan of an `hfmodel:` key with the item the user saw: a different size or last-used/modified time is "Situation changed", and so is a size or time that wasn't known at scan time.
+3. **Nested project roots.** A Hugging Face entry whose parent folder is any configured project root is never listed (`Finder.visit`) and never deletable (`allowed_path`, the one-path rescan), wherever the roots are. Before, with roots `~/Projects` and `~/Projects/art`, an entry directly in `art` was deletable outside `~/Documents` and a refused row under it.
+4. **Cloud-only model files.** `validate_file` refuses a file that became cloud-only (`core.is_dataless`) since the scan, as defense in depth.
