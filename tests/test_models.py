@@ -527,6 +527,23 @@ class WiringTests(ModelsBase):
         self.assertEqual((ok, msg), (False, "REFUSED: " + core.SITUATION_CHANGED))
         self.assertTrue(os.path.isdir(entry))
 
+    def test_hf_entry_grown_with_older_blob_is_situation_changed(self):
+        # The size alone: a blob older than the newest one leaves the date as it was.
+        entry = self.project_entry()
+        it = self.by_key(self.full_scan())["hfmodel:Documents/Projects/art/hf/hub/" + FLUX]
+        older = os.path.join(entry, "blobs", "fedcba9876543210")
+        with open(older, "wb") as f:
+            f.write(b"y" * MB)
+            f.flush()
+            os.fsync(f.fileno())
+        os.utime(older, (it.mtime - 3600, it.mtime - 3600))
+        [fresh] = models.rescan(it.key, self.cfg, self.env)
+        self.assertEqual(fresh.mtime, it.mtime)
+        self.assertNotEqual(fresh.size, it.size)
+        with self.assertRaises(core.UnsafeTarget) as cm:
+            core.validate_item(it, self.cfg, env=self.env)
+        self.assertEqual(str(cm.exception), core.SITUATION_CHANGED)
+
     def test_hf_entry_blob_rewritten_same_size_is_situation_changed(self):
         entry = self.project_entry()
         it = self.by_key(self.full_scan())["hfmodel:Documents/Projects/art/hf/hub/" + FLUX]

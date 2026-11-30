@@ -297,7 +297,7 @@ devclean menubar uninstall
 - `~/.cache/huggingface` is never deleted whole, and its login is kept. Its `datasets` and `xet` folders can be deleted; `hub` only one model folder at a time (see AI models).
 - A Hugging Face model folder is measured again right before it is deleted. If its size or date changed since the scan (a file added, removed or rewritten), it is refused ("Situation changed: scan again").
 - The uv and pnpm commands are pinned like Docker's: exactly `uv cache clean` and `pnpm store prune`, run from the home folder with a minimal environment.
-- Files moved to the Trash must be regular files (not folders or symlinks) directly in `~/Downloads` or one level down, must still match their rule when re-checked just before the move, and must be the same file the scan saw (same inode, size and modification time). A file written to since it was last opened counts as used then.
+- Downloads files moved to the Trash must be regular files (not folders or symlinks) directly in `~/Downloads` or one level down, must still match their rule when re-checked just before the move, and must be the same file the scan saw (same inode, size and modification time). A file written to since it was last opened counts as used then.
 - Model files moved to the Trash (AI models) must be regular, local files (not folders, symlinks or cloud-only files) with one of the model extensions, larger than 500 MB, inside one of your project folders where the project scan reaches them (no symlinked folder on the way), and the same file the scan saw (same inode, size and modification time). The app's Trash helper checks again on its own: the file must be below your home folder in a folder, never in `~/Library`, `~/.cache`, the Trash, `~/Downloads` or the protected folders above, in any letter case.
 
 **You choose; Labyrinth Cleaner warns.** Items that might break something are offered, never preselected, with a red warning that says what breaks:
@@ -350,4 +350,4 @@ The list of browser folders comes from MacSweep (MIT).
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Labyrinth Cleaner and devclean delete folders permanently (Downloads files and archives go to the Trash), and they come with no warranty. Use `--dry-run` or the review screen first.
+MIT. See [LICENSE](LICENSE). Labyrinth Cleaner and devclean delete folders permanently (Downloads files, apps, archives and AI model files go to the Trash), and they come with no warranty. Use `--dry-run` or the review screen first.
