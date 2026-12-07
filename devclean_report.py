@@ -53,8 +53,12 @@ def segment_of(it: core.Item) -> str:
         return "homebrew"
     if it.category == "Simulator" or it.kind == "simdevice":
         return "sim"
-    if it.category == "Android":
+    if it.category == "Android":          # emulators and NDK
         return "android"
+    if it.category == "Temp":             # /private/tmp is outside home: the unmeasured rest
+        return "other"
+    if it.category in ("CocoaPods", "Python"):
+        return "caches"
     if it.key == "derived-data" or it.key.startswith("archive:") or it.category == "DeviceSupport":
         return "xcode"
     if it.category == "Web":
@@ -113,6 +117,8 @@ def _row(rid, group, members, label, path):
         "mtime": max(mtimes) if mtimes else None,
         "version": lead.meta.get("version") if lead.category in ("Applications", "Homebrew", "Browser") else None,
         "upper_bound": bool(lead.meta.get("upper_bound")),
+        # Another row that deletes this one too (an emulator's wipe data covers its snapshots).
+        "covered_by": lead.meta.get("covered_by"),
         "cost_tag": lead.cost_tag,
         "cost": lead.cost,
         "stale": core.stale_label(stale_days) if group == "time" else None,
@@ -122,9 +128,19 @@ def _row(rid, group, members, label, path):
         "kind": lead.kind,
         "preselect": False,          # the page never ticks anything for the user
         "members": [{"key": m.key, "label": m.label, "size": m.size, "deletes": m.deletes,
-                     "upper_bound": bool(m.meta.get("upper_bound"))}
+                     "upper_bound": bool(m.meta.get("upper_bound")),
+                     "covered_by": m.meta.get("covered_by")}
                     for m in members],
     }
+
+
+def _project_name(project: str) -> str:
+    """The project's folder name; for an `ios` or `android` folder (Pods, a project .gradle)
+    the folder above it, the app it belongs to."""
+    parts = project.split(os.sep)
+    if len(parts) > 1 and parts[-1] in ("ios", "android"):
+        return parts[-2]
+    return parts[-1]
 
 
 def build_rows(items: list, home: str) -> list:
@@ -144,7 +160,7 @@ def build_rows(items: list, home: str) -> list:
     for (group, project_dir), members in projects.items():
         members.sort(key=_artifact_index)
         names = " + ".join(os.path.basename(m.path) for m in members)
-        label = f"{os.path.basename(members[0].project)} · {names}"
+        label = f"{_project_name(members[0].project)} · {names}"
         rid = f"{group}:{os.path.relpath(project_dir, home)}"
         rows.append(_row(rid, group, members, label, _tilde(project_dir, home)))
     rows.sort(key=lambda r: (GROUP_ORDER[r["group"]], -(r["size"] or 0), r["label"]))
@@ -176,7 +192,6 @@ def measure_extras(cfg: core.Config, measure=core.du_bytes) -> dict:
         "sim_devices": cfg.sim_devices_dir,
         "android_sdk": cfg.android_sdk,
         "android_avd": cfg.avd_dir,
-        "gradle_modules": os.path.join(cfg.gradle_caches, "modules-2"),
     }
 
     def one(p):
@@ -190,9 +205,12 @@ def measure_extras(cfg: core.Config, measure=core.du_bytes) -> dict:
 def disk_map(res: core.ScanResult, extras: dict) -> list:
     size = dict.fromkeys(MEASURED, 0)
     reclaim = {sid: 0 for sid, _ in SEGMENTS}
+    covered = core.covered_keys(res.offerable)
     for it in res.items:
         seg = segment_of(it)
-        if it.offerable:
+        # "Other" holds personal files that are never offered as a total (Downloads, iOS
+        # backups); only the temp root, outside home, adds its reclaim there.
+        if it.offerable and it.key not in covered and (seg != "other" or it.category == "Temp"):
             reclaim[seg] += core.counted_size(it)
         # Simulator data folders are measured whole in extras["sim_devices"].
         # Docker has no separate total: its segment is the sum of its items.
@@ -203,11 +221,10 @@ def disk_map(res: core.ScanResult, extras: dict) -> list:
     size["homebrew"] = res.homebrew_bytes
     size["sim"] += extras.get("sim_devices", 0)
     size["android"] = extras.get("android_sdk", 0) + extras.get("android_avd", 0)
-    size["caches"] += extras.get("gradle_modules", 0)
     used = res.total_bytes - res.free_bytes
     size["other"] = max(0, used - sum(size[s] for s in MEASURED))
     size["free"] = res.free_bytes
-    reclaim["other"] = reclaim["free"] = 0
+    reclaim["free"] = 0
     return [{"id": sid, "label": label, "bytes": size[sid], "reclaimable": reclaim[sid]}
             for sid, label in SEGMENTS]
 
@@ -238,10 +255,11 @@ def scan_payload(res: core.ScanResult, cfg: core.Config, scan_id: str, duration_
         # Trash moves (review tier) free nothing until the Trash is emptied, so the
         # headline leaves them out; "with no cost" counts only NO COST safe items.
         "headline": {
-            "reclaimable": sum(core.counted_size(i) for i in res.offerable
-                              if i.tier != core.REVIEW and not i.key.startswith("brew:pkg:")),
-            "no_cost": sum(core.counted_size(i) for i in res.offerable
-                           if i.tier == core.SAFE and i.cost_tag == "NO COST"),
+            "reclaimable": core.counted_total(
+                [i for i in res.offerable
+                 if i.tier != core.REVIEW and not i.key.startswith("brew:pkg:")]),
+            "no_cost": core.counted_total(
+                [i for i in res.offerable if i.tier == core.SAFE and i.cost_tag == "NO COST"]),
         },
         "segments": disk_map(res, extras),
         "rows": build_rows(res.items, cfg.home),

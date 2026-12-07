@@ -43,6 +43,20 @@ PRUNE_DIRS = {"node_modules", ".next", "build", ".dart_tool", ".git", "Pods",
               ".gradle", ".symlinks", ".idea", ".venv", "venv", "DerivedData"}
 MAX_PROJECT_DEPTH = 6
 
+# Pruned folders that are still offered when their marker proves what they are:
+# name -> (key prefix, category, tier). A `.venv` is only one with a `pyvenv.cfg` in it.
+PROJECT_EXTRAS = {"Pods": ("pods", "CocoaPods", OPTIN),
+                  ".venv": ("venv", "Python", OPTIN),
+                  "venv": ("venv", "Python", OPTIN),
+                  ".gradle": ("projgradle", "Gradle", SAFE)}
+GRADLE_PROJECT_MARKERS = ("settings.gradle", "settings.gradle.kts", "build.gradle",
+                          "build.gradle.kts", "gradlew")
+EXTRA_NOTES = {"pods": "needs `pod install` again",
+               "venv": "needs its packages installed again (for example `uv sync` or `pip install`)",
+               "projgradle": "Gradle rebuilds it"}
+PROJGRADLE_JDK_WARNING = ("Android Studio's Gradle JDK choice for this project is stored here; "
+                          "you may need to pick it again.")
+
 GRADLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)+(?:-[\w.]+)?$")
 DEVICE_SUPPORT_RE = re.compile(
     r"^(?:(?P<model>[A-Za-z]+\d+,\d+) )?(?P<ver>\d+(?:\.\d+)*) \((?P<build>[^)]+)\)(?: (?P<arch>\S+))?$")
@@ -53,6 +67,8 @@ SIM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 # Warnings: an item that carries one is offered (never preselected) and the
 # gate refuses it if a fresh scan shows a different warning.
 NEWEST_IOS_WARNING = "This is your newest iOS runtime. New simulators need it."
+GRADLE_WRAPPER_RE = re.compile(r"^gradle-(\d+(?:\.\d+)+(?:-[\w.]+)?)-(bin|all)$")
+JDK_ARCHIVE_SUFFIXES = (".tar.gz", ".zip")
 GRADLE_NEWEST_WARNING = "The version your projects probably use. It downloads again on the next build."
 DEVSUPPORT_NEWEST_WARNING = "Re-copied the next time you debug on that iPhone."
 ARCHIVE_WARNING = "Shipped builds. You need them to read crash reports for those versions."
@@ -98,15 +114,24 @@ class Config:
     project_roots: Optional[tuple] = None
     android_sdk: Optional[str] = None
     app_roots: Optional[tuple] = None
+    # Leftover temp folders: its direct children are the only targets outside home.
+    tmp_root: Optional[str] = None
 
     def __post_init__(self):
         self.home = os.path.realpath(os.path.expanduser(self.home))
+        real_home = None
         if self.app_roots is None:
             # Only the real home sees the real /Applications; fixture homes stay inside.
-            if is_real_home(self.home):
+            real_home = is_real_home(self.home)
+            if real_home:
                 self.app_roots = ("/Applications", self.p("Applications"))
             else:
                 self.app_roots = (self.p(".fixture-root/Applications"), self.p("Applications"))
+        if self.tmp_root is None:
+            # Likewise /private/tmp: a fixture home gets its own temp root inside.
+            if real_home is None:
+                real_home = is_real_home(self.home)
+            self.tmp_root = "/private/tmp" if real_home else self.p(".fixture-root/tmp")
         if self.project_roots is None:
             candidates = [self.p(d) for d in DEFAULT_PROJECT_DIRS]
             candidates += saved_project_folders(load_settings(self.home))
@@ -545,6 +570,12 @@ def _models():
     return devclean_models
 
 
+def _devtools():
+    """devclean_devtools, imported on first use (it imports this module)."""
+    import devclean_devtools
+    return devclean_devtools
+
+
 def _real_running_apps() -> list:
     return _general().running_apps()
 
@@ -555,6 +586,17 @@ def _real_app_metadata(paths: list) -> dict:
 
 def _real_running_app_paths() -> set:
     return _general().running_bundle_paths()
+
+
+def _real_running_avds() -> set:
+    """Names of the running Android emulators. Raises when the processes can't be listed:
+    the caller then holds every emulator back (fail closed)."""
+    # -ww: never cut a long command line short (the -avd argument may come late).
+    r = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True,
+                       timeout=3)
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        raise OSError(f"ps failed: {(r.stderr or '').strip() or r.returncode}")
+    return _devtools().parse_running_avds(r.stdout)
 
 
 def _real_apple_silicon() -> bool:
@@ -603,6 +645,8 @@ class Env:
     running_app_paths: Callable[[], set] = lambda: set()
     # `xcode-select -p`, or None when unknown.
     active_developer_dir: Callable[[], Optional[str]] = lambda: None
+    # Names of the running Android emulators; raises when they can't be listed.
+    running_avds: Callable[[], set] = lambda: set()
 
     @classmethod
     def real(cls, home: Optional[str] = None) -> "Env":
@@ -612,6 +656,7 @@ class Env:
                    app_metadata=_real_app_metadata, apple_silicon=_real_apple_silicon,
                    running_app_paths=_real_running_app_paths, user_uid=os.getuid,
                    active_developer_dir=_real_active_developer_dir,
+                   running_avds=_real_running_avds,
                    docker=subprocess.run if shutil.which("docker") else None,
                    find_tool=lambda n: _tools().find_tool(n, home), tool_runner=subprocess.run)
 
@@ -687,13 +732,54 @@ def find_projects(root: str, warnings: Optional[list] = None, visit: Optional[Ca
             yield dirpath, pub, pkg
 
 
+def extra_marker_ok(parent: str, name: str) -> bool:
+    """True when `parent/name` is a Pods, venv or project .gradle folder by its marker."""
+    if name == "Pods":
+        return os.path.isfile(os.path.join(parent, "Podfile"))
+    if name in (".venv", "venv"):
+        return os.path.isfile(os.path.join(parent, name, "pyvenv.cfg"))
+    if name == ".gradle":
+        return any(os.path.isfile(os.path.join(parent, m)) for m in GRADLE_PROJECT_MARKERS)
+    return False
+
+
+def _extra_items(cfg: Config, root: str, d: str, filenames=None) -> list:
+    """Pods, venv and project .gradle rows of folder `d` (never of a root itself).
+    Read from the filesystem: the walk prunes these names from its folder list."""
+    if os.path.normpath(d) == os.path.normpath(root):
+        return []
+    items = []
+    rel = os.path.relpath(d, root)
+    key_rel = os.path.relpath(d, cfg.home)
+    for name, (prefix, category, tier) in PROJECT_EXTRAS.items():
+        t = os.path.join(d, name)
+        if not os.path.isdir(t) or os.path.islink(t) or not extra_marker_ok(d, name):
+            continue
+        warning = ""
+        if prefix == "projgradle" and os.path.isfile(os.path.join(t, "config.properties")):
+            # Android Studio keeps the project's Gradle JDK choice there: Check first.
+            tier, warning = CAUTION, PROJGRADLE_JDK_WARNING
+        items.append(Item(key=f"{prefix}:{key_rel}/{name}", category=category,
+                          label=f"{rel}/{name}", tier=tier, path=t,
+                          note=EXTRA_NOTES[prefix], preselect=(tier == SAFE),
+                          project=rel, meta={"project_dir": d}, warning=warning))
+    return items
+
+
 def scan_projects(cfg: Config, warnings: Optional[list] = None,
                   visit: Optional[Callable] = None) -> list:
     """Build-folder items of every project under the roots. `visit(root, dirpath, dirnames,
     filenames)`, when given, sees every folder of the same walk (see find_projects)."""
     items, seen = [], set()
     for root in cfg.project_roots:
-        v = (lambda dp, dn, fn, root=root: visit(root, dp, dn, fn)) if visit else None
+        def v(dp, dn, fn, root=root):
+            for it in _extra_items(cfg, root, dp, fn):
+                r = os.path.realpath(it.path)
+                if r not in seen:
+                    seen.add(r)
+                    items.append(it)
+            if visit:
+                visit(root, dp, dn, fn)
         for d, pub, pkg in find_projects(root, warnings, v):
             real = os.path.realpath(d)
             if real in seen:
@@ -764,6 +850,72 @@ def scan_gradle_versions(cfg: Config) -> list:
         else:
             items.append(Item(key=f"gradle:{v}", category="Gradle", label=f"Gradle caches {v}",
                               tier=SAFE, path=path, note=f"older than {newest}", preselect=True))
+    return items
+
+
+def _file_bytes(path: str) -> int:
+    try:
+        return os.lstat(path).st_blocks * 512
+    except OSError:
+        return 0
+
+
+def scan_gradle_extras(cfg: Config) -> list:
+    """modules-2, wrapper distributions, downloaded JDKs and their download archives."""
+    gradle = os.path.dirname(cfg.gradle_caches)
+    items = []
+
+    def real_dir(p):
+        return os.path.isdir(p) and not os.path.islink(p)
+
+    modules = os.path.join(cfg.gradle_caches, "modules-2")
+    if real_dir(modules):
+        items.append(Item(key="gradle-modules", category="Gradle", label="Gradle downloaded libraries",
+                          tier=CAUTION, path=modules, note="libraries every project downloaded"))
+
+    dists = os.path.join(gradle, "wrapper", "dists")
+    if real_dir(dists):
+        names = sorted(n for n in os.listdir(dists) if real_dir(os.path.join(dists, n)))
+        keys = {n: version_key(m.group(1)) for n in names if (m := GRADLE_WRAPPER_RE.match(n))}
+        newest = max(keys.values()) if keys else None
+        for n in sorted(names, key=lambda n: (n not in keys, keys.get(n, ()), n)):
+            path = os.path.join(dists, n)
+            if n not in keys:
+                items.append(Item(key=f"gradlewrap:{n}", category="Gradle", label=f"Gradle wrapper {n}",
+                                  tier=CAUTION, path=path, note="not a Gradle version"))
+            elif keys[n] == newest:
+                items.append(Item(key=f"gradlewrap:{n}", category="Gradle", label=f"Gradle wrapper {n}",
+                                  tier=CAUTION, path=path, note="newest Gradle version",
+                                  warning=GRADLE_NEWEST_WARNING))
+            else:
+                items.append(Item(key=f"gradlewrap:{n}", category="Gradle", label=f"Gradle wrapper {n}",
+                                  tier=SAFE, path=path, note="older than the newest", preselect=True))
+
+    jdks = os.path.join(gradle, "jdks")
+    if real_dir(jdks):
+        archives = []
+        for n in sorted(os.listdir(jdks)):
+            path = os.path.join(jdks, n)
+            if real_dir(path):
+                argv = ["rm", "-rf", "--", path]
+                lock = path + ".reserved.lock"
+                if os.path.isfile(lock) and not os.path.islink(lock):
+                    argv.append(lock)
+                items.append(Item(key=f"gradlejdk:{n}", category="Gradle", label=f"Gradle JDK {n}",
+                                  tier=CAUTION, kind="paths", path=path, argv=argv,
+                                  note="a Java version Gradle downloaded"))
+            elif (n.endswith(JDK_ARCHIVE_SUFFIXES) and os.path.isfile(path)
+                  and not os.path.islink(path)):
+                archives.append(path)
+                lock = path + ".lock"
+                if os.path.isfile(lock) and not os.path.islink(lock):
+                    archives.append(lock)
+        if archives:
+            items.append(Item(key="gradle-jdk-archives", category="Gradle",
+                              label="Gradle JDK download archives", tier=OPTIN, kind="paths",
+                              path=jdks, argv=["rm", "-rf", "--", *archives],
+                              size=sum(_file_bytes(p) for p in archives),
+                              note="already unpacked, not read again"))
     return items
 
 
@@ -1326,11 +1478,22 @@ def cost_for(it: Item) -> tuple:
         return "", it.note
     if it.key in FIXED_COSTS:
         return FIXED_COSTS[it.key]
+    # Chosen by key before any category branch: devtools' "Android" rows aren't system images.
+    if _devtools().owns(it):
+        return _devtools().cost(it)
     if it.key.startswith("dotcache:") and it.meta.get("dot_cost"):
         tag, text = it.meta["dot_cost"]
         return (tag or f"{human(it.size)} DL"), text
     if it.key.startswith("gradle:"):
         return "~2 MIN", f"Re-downloaded only if a project still uses Gradle {it.key[7:]}."
+    if it.key == "gradle-modules":
+        return "~5 MIN", "Every project downloads its libraries again on the next build."
+    if it.key.startswith("gradlewrap:"):
+        return "~1 MIN", "Gradle downloads this version again if a project still uses it."
+    if it.key.startswith("gradlejdk:") or it.key == "gradle-jdk-archives":
+        return "~2 MIN", "Gradle downloads this Java version again when a project needs it."
+    if it.key.startswith(("pods:", "venv:", "projgradle:")):
+        return "~2 MIN", it.note
     if it.key == "derived-data":
         return "~5 MIN", "Xcode re-indexes and rebuilds."
     if it.category == "Flutter":
@@ -1371,6 +1534,8 @@ def cost_for(it: Item) -> tuple:
         return "FINAL", _general().TRASH_COST
     if it.key == "docker:builder":
         return "~5 MIN", _general().DOCKER_BUILDER_COST
+    if it.key == "docker:containers":
+        return "~1 MIN", _general().DOCKER_CONTAINERS_COST
     if it.key == "docker:images":
         return f"{human(it.size)} DL", _general().DOCKER_IMAGES_COST
     if it.key == "brew:cleanup":
@@ -1403,7 +1568,9 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         deletes = ", ".join(tilde(p, home) for p in (it.argv or [])[3:])
     else:
         deletes = tilde(it.path, home) if it.kind in ("path", "trash", "finder-trash") else (it.command or "")
-    if it.kind in ("trash", "finder-trash"):
+    if _devtools().owns(it):
+        restore = _devtools().restore(it)
+    elif it.kind in ("trash", "finder-trash"):
         restore = (DOWNLOAD_RESTORE if it.key.startswith(("download:", "app:", "modelfile:"))
                    else TRASH_RESTORE)
     elif it.kind == "runtime":
@@ -1424,8 +1591,18 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         restore = "Rebuilt automatically by the next build."
     elif it.key.endswith("/node_modules"):
         restore = "Run `npm install` to get it back."
-    elif it.key.startswith("gradle:"):
+    elif it.key.startswith("pods:"):
+        restore = "Run `pod install` to get it back."
+    elif it.key.startswith("venv:"):
+        restore = "Recreate it and install its packages again (for example `uv sync`)."
+    elif it.key.startswith("projgradle:"):
+        restore = "Rebuilt automatically by the next Gradle build."
+    elif it.key.startswith(("gradle:", "gradlewrap:")):
         restore = "Downloaded again by the next build that needs it."
+    elif it.key == "gradle-modules":
+        restore = "Downloaded again by the next build."
+    elif it.key.startswith("gradlejdk:") or it.key == "gradle-jdk-archives":
+        restore = "Downloaded again when a project needs that Java version."
     elif it.category == "DeviceSupport":
         restore = "Re-copied from the iPhone the next time you debug on it."
     elif it.category == "Android":
@@ -1440,6 +1617,8 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         restore = "Can't be undone."
     elif it.key == "docker:builder":
         restore = "Rebuilt by the next image build."
+    elif it.key == "docker:containers":
+        restore = "Run the project again (for example `docker compose up`)."
     elif it.key == "docker:images":
         restore = "Downloaded again the next time a container needs them."
     elif it.key.startswith("brew:pkg:"):
@@ -1481,8 +1660,8 @@ def execution_order(items: list) -> list:
     unavailable than were listed), and `finder-trash` last, after the helper's Trash moves
     (they go to Finder in one request). The rest keep their order, except that within a family
     its members are reordered among the positions the family already occupies:
-    simulators before runtimes, runtimes by version ascending, Gradle versions ascending,
-    DeviceSupport entries oldest first per model.
+    simulators before runtimes, runtimes by version ascending, Gradle versions, wrapper
+    distributions and NDK versions ascending, DeviceSupport entries oldest first per model.
     """
     def head(i):
         return {"empty-trash": 0, "simctl-unavailable": 1, "finder-trash": 3}.get(i.kind, 2)
@@ -1494,6 +1673,12 @@ def execution_order(items: list) -> list:
                       lambda i: (i.key == "brew:cleanup", i.key))
     ordered = _refill(ordered, lambda i: "gradle" if i.key.startswith("gradle:") else None,
                       lambda i: version_key(i.key[len("gradle:"):]))
+    ordered = _refill(ordered, lambda i: "gradlewrap" if i.key.startswith("gradlewrap:") else None,
+                      lambda i: (version_key(i.key[len("gradlewrap:"):]), i.key))
+    # NDK versions oldest first (ndk-bundle, never "the newest", before them): deleting the
+    # newest first would make the next one the newest, a warning the user never saw.
+    ordered = _refill(ordered, lambda i: "ndk" if i.key.startswith("ndk:") else None,
+                      lambda i: (i.key != "ndk:ndk-bundle", version_key(i.key[len("ndk:"):]), i.key))
 
     def model(i):
         if not i.key.startswith("devsupport:"):
@@ -1539,6 +1724,13 @@ def counted_size(it) -> int:
     return 0 if it.meta.get("upper_bound") else (it.size or 0)
 
 
+def counted_total(items) -> int:
+    """Sum of `counted_size` over `items`, a row another of them covers (an emulator's
+    snapshots inside its wipe data) counted once, with its cover."""
+    covered = covered_keys(list(items))
+    return sum(counted_size(i) for i in items if i.key not in covered)
+
+
 @dataclass
 class ScanResult:
     items: list
@@ -1554,7 +1746,7 @@ class ScanResult:
         return [i for i in self.items if i.offerable]
 
     def reclaimable(self) -> int:
-        return sum(counted_size(i) for i in self.offerable)
+        return counted_total(self.offerable)
 
 
 TIER_ORDER = {SAFE: 0, OPTIN: 1, CAUTION: 2, REVIEW: 3, PROTECTED: 4}
@@ -1571,17 +1763,29 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     # Model findings ride on the project walk (no second walk); Hugging Face items carry
     # their size already, so size_of below skips them.
     mf = _models().Finder(cfg, env)
-    items += scan_projects(cfg, project_warnings, visit=mf.visit)
+    pf = _devtools().PinFinder(cfg)
+
+    def visit(root, dirpath, dirnames, filenames):
+        mf.visit(root, dirpath, dirnames, filenames)    # first: it may prune dirnames
+        pf.visit(root, dirpath, dirnames, filenames)
+
+    items += scan_projects(cfg, project_warnings, visit=visit)
     items += scan_fixed(cfg, xr)
     items += scan_gradle_versions(cfg)
+    items += scan_gradle_extras(cfg)
     items += scan_device_support(cfg)
     items += scan_android(cfg)
+    items += _devtools().scan_avds(cfg, env, sizes=measure)
+    items += _devtools().scan_ndk(cfg, env, pf)
+    items += _devtools().scan_dart(cfg, env, pf)
+    items += _devtools().scan_argos(cfg)
     rt_items, warnings = scan_runtimes(cfg, sim)
     warnings = project_warnings + warnings
     items += rt_items
     items += scan_simulators(cfg, sim)
     items += scan_archives(cfg)
     now = time.time() if now is None else now
+    items += _devtools().scan_tmp(cfg, env, now, warnings=warnings)
     items += scan_downloads(cfg, env, now)
     g = _general()
     items += g.scan_app_caches(cfg, env, warnings)
@@ -1682,8 +1886,14 @@ def validate_path(path: str, cfg: Config) -> str:
     if real != norm:
         raise UnsafeTarget(f"path resolves elsewhere ({real}): {norm}")
     home = cfg.home
+    # The one target outside home: a direct child of the temp root, the user's own.
+    if _devtools().tmp_allowed(real, cfg):
+        return real
     if real.casefold() in ("/", home.casefold()) or not is_within(real, home):
         raise UnsafeTarget(f"outside home or is home itself: {real}")
+    # The one way into the protected ~/.android/avd: an emulator's wipe-data names only.
+    if _devtools().avd_allowed(real, cfg):
+        return real
     # Case-insensitive: on the data volume ~/downloads is ~/Downloads.
     for d in deny_paths(cfg):
         if within_ci(real, d):
@@ -1700,6 +1910,8 @@ def validate_path(path: str, cfg: Config) -> str:
             return real
         if base in WEB_ARTIFACTS and os.path.isfile(os.path.join(parent, "package.json")):
             return real
+        if base in PROJECT_EXTRAS and extra_marker_ok(parent, base):
+            return real
         # A Hugging Face cache entry the project walk reaches (no symlink, prune or depth
         # escape on the way), never one directly in a root.
         if _models().allowed_path(real, cfg):
@@ -1713,6 +1925,16 @@ def validate_path(path: str, cfg: Config) -> str:
         return real
     # 3. Old Gradle version caches
     if parent == os.path.realpath(cfg.gradle_caches) and GRADLE_VERSION_RE.match(base):
+        return real
+    # 3b. The rest of ~/.gradle: libraries, wrapper distributions, JDKs and their archives.
+    # Never ~/.gradle itself, gradle.properties, init.d or the folders that hold these.
+    gradle = os.path.realpath(os.path.dirname(cfg.gradle_caches))
+    if real == os.path.join(os.path.realpath(cfg.gradle_caches), "modules-2"):
+        return real
+    if parent == os.path.join(gradle, "wrapper", "dists") and os.path.isdir(real):
+        return real
+    if parent == os.path.join(gradle, "jdks") and (
+            os.path.isdir(real) or base.endswith((".reserved.lock", ".lock") + JDK_ARCHIVE_SUFFIXES)):
         return real
     # 4. iOS DeviceSupport entries
     if parent == os.path.realpath(cfg.device_support_dir):
@@ -1740,6 +1962,10 @@ def validate_path(path: str, cfg: Config) -> str:
             return real
     # 4e2. A Hugging Face entry directly in ~/.cache/huggingface/hub (no symlink on the way)
     if _models().allowed_path(real, cfg):
+        return real
+    # 4e3. NDK versions, the pub and Dart caches, fvm versions and argos-translate: exact
+    # targets, after the ~/Documents refusal (an SDK linked into ~/Documents is refused).
+    if _devtools().allowed_path(real, cfg):
         return real
     # 4f. Chromium browsers: only the exact model and cache folder names, never through a
     # symlink, never in System Profile or Guest Profile. (Running browsers: validate_item's
@@ -1778,7 +2004,8 @@ def _rescan_projects(key: str, cfg: Config, sim, env, now) -> list:
             return []
         pub = os.path.isfile(os.path.join(d, "pubspec.yaml"))
         pkg = os.path.isfile(os.path.join(d, "package.json"))
-        return _project_items(cfg, root, d, pub, pkg)
+        items = _project_items(cfg, root, d, pub, pkg)
+        return items + _extra_items(cfg, root, d)
     return []
 
 
@@ -1808,8 +2035,21 @@ RESCANNERS = {
     "simctl-unavailable": lambda key, cfg, sim, env, now: scan_runtimes(cfg, sim)[0],
     "simdevice:": lambda key, cfg, sim, env, now: scan_simulators(cfg, sim),
     "gradle:": lambda key, cfg, sim, env, now: scan_gradle_versions(cfg),
+    "gradlewrap:": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
+    "gradlejdk:": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
+    "gradle-jdk-archives": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
+    "gradle-modules": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
     "devsupport:": lambda key, cfg, sim, env, now: scan_device_support(cfg),
     "android:": lambda key, cfg, sim, env, now: scan_android(cfg),
+    "avdsnap:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "avdwipe:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "tmp:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "ndk:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "pubcache": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "dartserver": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "fvm:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "argos-models": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "argos-cache": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
     "download:": _rescan_download,
     "archive:": lambda key, cfg, sim, env, now: scan_archives(cfg),
     "appcache:": lambda key, cfg, sim, env, now: _general().scan_app_caches(cfg, env),
@@ -1829,6 +2069,9 @@ RESCANNERS = {
     "brew:": lambda key, cfg, sim, env, now: _brew().scan_brew(cfg, env, [], sizes=False)[0],
     "flutter:": _rescan_projects,
     "web:": _rescan_projects,
+    "pods:": _rescan_projects,
+    "venv:": _rescan_projects,
+    "projgradle:": _rescan_projects,
     "derived-data": _rescan_fixed,
     "shorebird-cache": _rescan_fixed,
     "gradle-build-cache": _rescan_fixed,
@@ -1997,8 +2240,9 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # So is a browser row whose running apps can't be listed now, a model that is
         # still there but no longer qualifies (shrunk, moved out of reach), and a ~/.cache
         # row no longer offered (an old Hugging Face selection whose only folder was hub).
+        # And a temp folder that changed, or isn't the user's, since the scan.
         if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:",
-                               "dotcache:"))
+                               "dotcache:", "avdsnap:", "avdwipe:", "tmp:"))
                 and it.path
                 and os.path.lexists(it.path)):
             raise UnsafeTarget(SITUATION_CHANGED)
@@ -2013,6 +2257,9 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # A Hugging Face entry that changed since the scan (a blob added, removed or
         # rewritten) is not the one the user saw.
         _models().validate_entry(it, fresh)
+    if it.key.startswith("tmp:"):
+        # Its newest mtime and size, as the scan saw them.
+        _devtools().validate_fresh(it, fresh)
     if it.kind in ("path", "paths"):
         _validate_paths_of(it, cfg)
         return
@@ -2081,12 +2328,14 @@ FINDER_APPS_DENIED = ("macOS didn't let Labyrinth Cleaner ask Finder to move app
 FINDER_TIMED_OUT = "Finder took too long. Scan again to see what moved."
 FIXTURE_APP_REFUSAL = "REFUSED: fixture mode never moves apps outside the fixture home"
 FIXTURE_REAL_HOME_REFUSAL = "REFUSED: fixture mode never moves anything from your real home to the Trash"
+FIXTURE_TMP_REFUSAL = "REFUSED: fixture mode never deletes temp folders outside the fixture home"
 
 
 def _fixture_refusal(it: Item, cfg: Config, runner: Callable) -> Optional[str]:
     """Development never moves a real app or file to the Trash. Fixture runs only move apps
     inside cfg.home, and nothing at all when cfg.home is the real home (`--simctl-fixture`
-    without `--home`)."""
+    without `--home`). Nor does it delete a temp folder outside cfg.home (the real
+    /private/tmp)."""
     if runner is not fixture_runner:
         return None
     if it.kind in ("trash", "finder-trash") and is_real_home(cfg.home):
@@ -2094,6 +2343,9 @@ def _fixture_refusal(it: Item, cfg: Config, runner: Callable) -> Optional[str]:
     if it.key.startswith("app:") and not (it.path and is_within(os.path.normpath(it.path), cfg.home)
                                           and it.path != cfg.home):
         return FIXTURE_APP_REFUSAL
+    if it.key.startswith("tmp:") and not (it.path and is_within(os.path.normpath(it.path), cfg.home)
+                                          and it.path != cfg.home):
+        return FIXTURE_TMP_REFUSAL
     return None
 
 
@@ -2102,8 +2354,18 @@ def execute_items(items: list, cfg: Config, sim: Optional[SimctlProvider] = None
                   now: Optional[float] = None):
     """Yields (item, ok, message) in order, like execute_item, except that every
     `finder-trash` item goes to Finder in ONE request (one password prompt), sent when the
-    first of them comes up."""
+    first of them comes up, and that a row covered by another one in `items` (an emulator's
+    snapshots by its wipe data) runs no command: the covering row runs when the first of the
+    two comes up, and the covered row reports its outcome."""
     finder = None
+    covered = covered_keys(items)
+    by_key = {i.key: i for i in items}
+    done = {}
+
+    def run(it):
+        if it.key not in done:
+            done[it.key] = execute_item(it, cfg, sim, runner=runner, env=env, now=now)
+        return done[it.key]
     for it in items:
         if it.kind == "finder-trash":
             if finder is None:
@@ -2111,9 +2373,22 @@ def execute_items(items: list, cfg: Config, sim: Optional[SimctlProvider] = None
                 finder = dict(zip((i.key for i in batch), execute_finder_batch(
                     batch, cfg, runner=runner, env=env, now=now, sim=sim)))
             ok, msg = finder[it.key]
+        elif it.key in covered:
+            cover = by_key[it.meta["covered_by"]]
+            ok, msg = covered_outcome(cover, run(cover)[0])
         else:
-            ok, msg = execute_item(it, cfg, sim, runner=runner, env=env, now=now)
+            ok, msg = run(it)
         yield it, ok, msg
+
+
+def covered_keys(items: list) -> set:
+    """Keys of the items another item in `items` already deletes (see execute_items)."""
+    return _devtools().covered_keys(items)
+
+
+def covered_outcome(cover: Item, ok: bool) -> tuple:
+    """(ok, message) for a covered item whose covering item `cover` ran with result `ok`."""
+    return _devtools().covered_outcome(cover, ok)
 
 
 def trash_helper() -> Optional[str]:

@@ -272,6 +272,7 @@ class UIServer:
                    "free_before": core.free_space(self.cfg.home),
                    "items": [{"key": it.key, "label": it.label, "size": it.size,
                               "upper_bound": bool(it.meta.get("upper_bound")),
+                              "covered_by": it.meta.get("covered_by"),
                               "status": "pending", "message": ""} for it in chosen]}
             self._jobs[job_id] = job
             self._latest = None          # the same scan can never be cleaned twice
@@ -311,19 +312,39 @@ class UIServer:
 
     def _run_job(self, job, chosen, cfg):
         pairs = list(zip(job["items"], chosen))
+        # A row another chosen row deletes too (an emulator's snapshots inside its wipe data)
+        # runs no command: its covering row runs when the first of the two comes up, as in
+        # core.execute_items, and it reports that row's outcome.
+        covered = core.covered_keys(chosen)
+        pair_of = {i.key: (e, i) for e, i in pairs}
         try:
             for entry, it in pairs:
                 with self._lock:
                     if entry["status"] != "pending":
                         continue          # already done in the Finder request below
+                    if it.key in covered:
+                        ce, ci = pair_of[it.meta["covered_by"]]
+                        if ce["status"] not in ("pending", "running", "cancelled"):
+                            # Its cover already ran (also when Stop came after it): this
+                            # row went with it, or failed with it.
+                            ok, msg = core.covered_outcome(ci, ce["status"] == "done")
+                            self._finish(entry, it, ok, msg)
+                            if ok:
+                                entry["message"] = msg          # "Included in ..."
+                            continue
                     if self._cancel.is_set():
                         entry["status"] = "cancelled"
                         entry["message"] = "Stopped before this one started"
                         continue
                     # All Finder apps go in one request: at most one password prompt.
-                    batch = ([(e, i) for e, i in pairs
-                              if i.kind == "finder-trash" and e["status"] == "pending"]
-                             if it.kind == "finder-trash" else [(entry, it)])
+                    if it.kind == "finder-trash":
+                        batch = [(e, i) for e, i in pairs
+                                 if i.kind == "finder-trash" and e["status"] == "pending"]
+                    elif it.key in covered:
+                        ce, ci = pair_of[it.meta["covered_by"]]
+                        batch = ([(ce, ci)] if ce["status"] == "pending" else []) + [(entry, it)]
+                    else:
+                        batch = [(entry, it)]
                     for e, _ in batch:
                         e["status"] = "running"
                 try:
@@ -331,6 +352,16 @@ class UIServer:
                         results = core.execute_finder_batch(
                             [i for _, i in batch], cfg, runner=self.runner, env=self.env,
                             sim=self.sim)
+                    elif it.key in covered:
+                        ce, ci = pair_of[it.meta["covered_by"]]
+                        if len(batch) == 2:
+                            results = [core.execute_item(ci, cfg, self.sim, runner=self.runner,
+                                                         env=self.env)]
+                            cover_ok = results[0][0]
+                        else:
+                            cover_ok = ce["status"] == "done"
+                            results = []
+                        results.append(core.covered_outcome(ci, cover_ok))
                     else:
                         results = [core.execute_item(it, cfg, self.sim, runner=self.runner,
                                                      env=self.env)]
@@ -339,6 +370,8 @@ class UIServer:
                 with self._lock:
                     for (e, i), (ok, msg) in zip(batch, results):
                         self._finish(e, i, ok, msg)
+                        if ok and i.key in covered:
+                            e["message"] = msg          # "Included in ..."
         finally:
             with self._lock:
                 job["state"] = "done"

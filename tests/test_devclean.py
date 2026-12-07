@@ -172,7 +172,6 @@ class DenyListTests(unittest.TestCase):
                     "Documents/Projects/web_app/src",
                     "Documents/Projects/web_app/build",    # build/ without pubspec.yaml
                     ".gradle/caches",
-                    ".gradle/caches/modules-2",
                     ".android/avd",
                     ""]:                                   # $HOME itself
             self.assertRefused(rel)
@@ -243,7 +242,7 @@ class DenyListTests(unittest.TestCase):
             self.assertIn(os.path.basename(path),
                           {"build", ".dart_tool", "node_modules", ".next", "DerivedData", "cache",
                            "_cacache", "CocoaPods", "Homebrew", "ms-playwright", "build-cache-1",
-                           "8.14", "9.8.0", "9.10.0"}, path)
+                           "8.14", "9.8.0", "9.10.0", "modules-2"}, path)
         self.assertNotIn(self.p("Documents/Projects/web_app/build"), rm_offered)
         self.assertNotIn(self.p("Documents/Projects/web_app/.next/node_modules"), rm_offered)
         info = {i.key: i for i in res.items}
@@ -318,6 +317,195 @@ class GradleTests(unittest.TestCase):
             self.assertNotIn("Gradle caches modules-2", items)
         finally:
             shutil.rmtree(tmp)
+
+
+class ProjectExtrasTests(unittest.TestCase):
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="devclean-test-"))
+        self.addCleanup(shutil.rmtree, self.home)
+        self.root = os.path.join(self.home, "Documents", "Projects")
+
+    @property
+    def cfg(self):      # built after the fixture folders exist: a missing root is dropped
+        return cfg_for(self.home)
+
+    def items(self):
+        return {i.key: i for i in core.scan_projects(self.cfg)}
+
+    def test_pods_in_expo_ios(self):
+        ios = os.path.join(self.root, "app/packages/mobile/ios")
+        write(os.path.join(ios, "Podfile"))
+        write(os.path.join(ios, "Pods/x"))
+        it = self.items()["pods:Documents/Projects/app/packages/mobile/ios/Pods"]
+        self.assertEqual((it.tier, it.category), (core.OPTIN, "CocoaPods"))
+        self.assertEqual(it.label, "app/packages/mobile/ios/Pods")
+        self.assertEqual(it.meta["project_dir"], ios)
+        self.assertFalse(it.preselect)
+        self.assertEqual(core.cost_for(it)[0], "~2 MIN")
+        self.assertIn("pod install", core.explain_for(it, self.home)[1])
+
+    def test_venv_in_python_project(self):
+        write(os.path.join(self.root, "spike/.venv/pyvenv.cfg"))
+        it = self.items()["venv:Documents/Projects/spike/.venv"]
+        self.assertEqual((it.tier, it.category), (core.OPTIN, "Python"))
+        self.assertIn("uv sync", core.explain_for(it, self.home)[1])
+
+    def test_project_gradle(self):
+        write(os.path.join(self.root, "svc/settings.gradle.kts"))
+        write(os.path.join(self.root, "svc/.gradle/x"))
+        it = self.items()["projgradle:Documents/Projects/svc/.gradle"]
+        self.assertEqual((it.tier, it.category), (core.SAFE, "Gradle"))
+        self.assertTrue(it.preselect)
+        self.assertEqual(core.cost_for(it), ("~2 MIN", "Gradle rebuilds it"))
+        self.assertIn("Gradle build", core.explain_for(it, self.home)[1])
+
+    JDK_WARNING = ("Android Studio's Gradle JDK choice for this project is stored here; "
+                   "you may need to pick it again.")
+
+    def test_project_gradle_with_stored_jdk_choice_is_check_first(self):
+        write(os.path.join(self.root, "svc/settings.gradle.kts"))
+        write(os.path.join(self.root, "svc/.gradle/config.properties"),
+              "java.home=/Library/Java/JavaVirtualMachines/x/Contents/Home\n")
+        write(os.path.join(self.root, "plain/settings.gradle"))
+        write(os.path.join(self.root, "plain/.gradle/x"))
+        items = self.items()
+        it = items["projgradle:Documents/Projects/svc/.gradle"]
+        self.assertEqual((it.tier, it.preselect, it.category), (core.CAUTION, False, "Gradle"))
+        self.assertEqual(it.warning, self.JDK_WARNING)
+        plain = items["projgradle:Documents/Projects/plain/.gradle"]
+        self.assertEqual((plain.tier, plain.preselect, plain.warning), (core.SAFE, True, ""))
+        # The gate's rescan sees the same row.
+        env = core.Env.fake()
+        fresh = core.rescan_item(it, self.cfg, core.NoSimctl(), env)
+        self.assertEqual((fresh.tier, fresh.warning), (core.CAUTION, self.JDK_WARNING))
+        core.validate_item(it, self.cfg, core.NoSimctl(), env)
+        # A row scanned before the choice was stored is refused: a warning it didn't show.
+        write(os.path.join(self.root, "plain/.gradle/config.properties"), "java.home=x\n")
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(plain, self.cfg, core.NoSimctl(), env)
+
+    def test_markers_required(self):
+        paths = [os.path.join(self.root, "a/.venv/x"), os.path.join(self.root, "b/ios/Pods/x"),
+                 os.path.join(self.root, "c/.gradle/x")]
+        for p in paths:
+            write(p)
+        self.assertEqual(self.items(), {})
+        for p in paths:
+            with self.assertRaises(core.UnsafeTarget):
+                core.validate_path(os.path.dirname(p), self.cfg)
+
+    def test_extras_not_in_root_itself(self):
+        write(os.path.join(self.root, ".venv/pyvenv.cfg"))
+        self.assertEqual(self.items(), {})
+
+    def test_symlinked_venv_not_listed(self):
+        real = os.path.join(self.home, "elsewhere/venv")
+        write(os.path.join(real, "pyvenv.cfg"))
+        mkdir(os.path.join(self.root, "p"))
+        os.symlink(real, os.path.join(self.root, "p/.venv"))
+        self.assertEqual(self.items(), {})
+
+    def test_caller_visit_still_called(self):
+        write(os.path.join(self.root, "p/.venv/pyvenv.cfg"))
+        seen = []
+        core.scan_projects(self.cfg, None, lambda root, dp, dn, fn: seen.append(dp))
+        self.assertIn(os.path.join(self.root, "p"), seen)
+
+    def test_rescan_extra(self):
+        cfgf = os.path.join(self.root, "p/.venv/pyvenv.cfg")
+        write(cfgf)
+        it = self.items()["venv:Documents/Projects/p/.venv"]
+        core.validate_item(it, self.cfg, core.NoSimctl(), core.Env.fake())
+        os.remove(cfgf)
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(it, self.cfg, core.NoSimctl(), core.Env.fake())
+
+
+class GradleExtrasTests(unittest.TestCase):
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="devclean-test-"))
+        self.addCleanup(shutil.rmtree, self.home)
+        g = os.path.join(self.home, ".gradle")
+        write(os.path.join(g, "caches/modules-2/files-2.1/x"))
+        for d in ("gradle-8.14.0-all", "gradle-9.9.3-bin", "gradle-REPLACEME-all"):
+            write(os.path.join(g, "wrapper/dists", d, "h/f"))
+        self.jdk = os.path.join(g, "jdks/eclipse_adoptium-17-aarch64-os_x.2")
+        write(os.path.join(self.jdk, "bin/java"))
+        write(self.jdk + ".reserved.lock", "")
+        write(os.path.join(g, "jdks/OpenJDK17U-x.tar.gz"))
+        write(os.path.join(g, "jdks/OpenJDK17U-x.tar.gz.lock"), "")
+        write(os.path.join(g, "jdks/CACHEDIR.TAG"))
+        write(os.path.join(g, "gradle.properties"))
+        write(os.path.join(g, "init.d/a.gradle"))
+        self.cfg = cfg_for(self.home)
+        self.items = {i.key: i for i in core.scan_gradle_extras(self.cfg)}
+
+    def test_modules_row(self):
+        it = self.items["gradle-modules"]
+        self.assertEqual((it.tier, it.kind, it.category), (core.CAUTION, "path", "Gradle"))
+        self.assertEqual(it.path, os.path.join(self.home, ".gradle/caches/modules-2"))
+        self.assertFalse(it.preselect)
+        self.assertEqual(core.cost_for(it)[1],
+                         "Every project downloads its libraries again on the next build.")
+        self.assertEqual(core.explain_for(it, self.home)[1], "Downloaded again by the next build.")
+
+    def test_wrapper_rows(self):
+        new = self.items["gradlewrap:gradle-9.9.3-bin"]
+        self.assertEqual(new.tier, core.CAUTION)
+        self.assertEqual(new.warning, core.GRADLE_NEWEST_WARNING)
+        old = self.items["gradlewrap:gradle-8.14.0-all"]
+        self.assertEqual((old.tier, old.preselect), (core.SAFE, True))
+        odd = self.items["gradlewrap:gradle-REPLACEME-all"]
+        self.assertEqual((odd.tier, odd.warning), (core.CAUTION, ""))
+        self.assertEqual(core.explain_for(old, self.home)[1],
+                         "Downloaded again by the next build that needs it.")
+        self.assertTrue(core.cost_for(old)[1])
+
+    def test_jdk_row_pairs_reserved_lock(self):
+        it = self.items["gradlejdk:eclipse_adoptium-17-aarch64-os_x.2"]
+        self.assertEqual((it.kind, it.tier), ("paths", core.CAUTION))
+        self.assertEqual(it.argv, ["rm", "-rf", "--", self.jdk, self.jdk + ".reserved.lock"])
+        self.assertEqual(core.cost_for(it)[1],
+                         "Gradle downloads this Java version again when a project needs it.")
+        self.assertEqual(core.explain_for(it, self.home)[1],
+                         "Downloaded again when a project needs that Java version.")
+
+    def test_jdk_archives_row(self):
+        it = self.items["gradle-jdk-archives"]
+        self.assertEqual((it.kind, it.tier, it.preselect), ("paths", core.OPTIN, False))
+        a = os.path.join(self.home, ".gradle/jdks/OpenJDK17U-x.tar.gz")
+        self.assertEqual(it.argv, ["rm", "-rf", "--", a, a + ".lock"])
+        self.assertFalse(any("CACHEDIR" in x for x in it.argv))
+        self.assertGreater(it.size, 0)
+        self.assertEqual(core.explain_for(it, self.home)[1],
+                         "Downloaded again when a project needs that Java version.")
+
+    def test_rows_pass_gate_and_full_scan(self):
+        res = core.scan(self.cfg, core.NoSimctl(), env=core.Env.fake())
+        by = {i.key: i for i in res.items}
+        for k in self.items:
+            self.assertTrue(by[k].offerable, k)
+            self.assertNotEqual(by[k].kind, "info", k)
+        self.assertGreater(by["gradle-modules"].size, 0)
+
+    def test_rescan_and_order(self):
+        for k in self.items:
+            fresh = core.rescan_item(self.items[k], self.cfg, core.NoSimctl(), core.Env.fake())
+            self.assertIsNotNone(fresh, k)
+        a, b = self.items["gradlewrap:gradle-9.9.3-bin"], self.items["gradlewrap:gradle-8.14.0-all"]
+        order = [i.key for i in core.execution_order([a, b])]
+        self.assertEqual(order, [b.key, a.key])
+
+    def test_gate_refuses_gradle_neighbours(self):
+        g = os.path.join(self.home, ".gradle")
+        for rel in ("gradle.properties", "init.d", "jdks", "wrapper/dists", "jdks/CACHEDIR.TAG"):
+            with self.assertRaises(core.UnsafeTarget, msg=rel):
+                core.validate_path(os.path.join(g, rel), self.cfg)
+        for rel in ("caches/modules-2", "wrapper/dists/gradle-8.14.0-all",
+                    "jdks/eclipse_adoptium-17-aarch64-os_x.2",
+                    "jdks/eclipse_adoptium-17-aarch64-os_x.2.reserved.lock",
+                    "jdks/OpenJDK17U-x.tar.gz", "jdks/OpenJDK17U-x.tar.gz.lock"):
+            core.validate_path(os.path.join(g, rel), self.cfg)
 
 
 # ============================================================ DeviceSupport

@@ -17,7 +17,7 @@ import devclean_core as core  # noqa: E402
 import devclean_report as rep  # noqa: E402
 from test_devclean import cfg_for, fixture_sim, make_home  # noqa: E402
 
-ZERO = dict.fromkeys(["sim_devices", "android_sdk", "android_avd", "gradle_modules"], 0)
+ZERO = dict.fromkeys(["sim_devices", "android_sdk", "android_avd"], 0)
 
 
 class ModelsSegmentTests(unittest.TestCase):
@@ -42,6 +42,19 @@ class ModelsSegmentTests(unittest.TestCase):
         seg = {s["id"]: s for s in rep.disk_map(res, dict.fromkeys(ZERO, 0))}
         self.assertEqual(seg["models"]["bytes"], hf.size + f.size)
         self.assertEqual(seg["caches"]["bytes"], 0)
+
+    def test_project_extras_named_by_the_project_above_ios_or_android(self):
+        def extra(key, cat, project, name, tier=core.OPTIN):
+            d = "/h/Documents/Projects/" + project
+            return core.Item(key=f"{key}:Documents/Projects/{project}/{name}", category=cat,
+                             label=f"{project}/{name}", tier=tier, path=f"{d}/{name}",
+                             size=10, project=project, meta={"project_dir": d})
+        items = [extra("pods", "CocoaPods", "shop/ios", "Pods"),
+                 extra("projgradle", "Gradle", "shop/android", ".gradle", core.SAFE),
+                 extra("pods", "CocoaPods", "ios", "Pods"),
+                 extra("venv", "Python", "tools/spike", ".venv")]
+        labels = sorted(r["label"] for r in rep.build_rows(items, "/h"))
+        self.assertEqual(labels, ["ios · Pods", "shop · .gradle", "shop · Pods", "spike · .venv"])
 
     def test_model_rows_are_separate(self):
         rows = rep.build_rows(list(self.items()), "/h")
@@ -168,7 +181,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rep.segment_of(rt), "sim")
 
     def test_disk_map_sums_to_total(self):
-        extras = {"sim_devices": 10, "android_sdk": 20, "android_avd": 5, "gradle_modules": 7}
+        extras = {"sim_devices": 10, "android_sdk": 20, "android_avd": 5}
         segs = rep.disk_map(self.res, extras)
         self.assertEqual([s["id"] for s in segs], [i for i, _ in rep.SEGMENTS])
         self.assertEqual([s["label"] for s in segs], [lbl for _, lbl in rep.SEGMENTS])
@@ -357,6 +370,8 @@ class ReportTests(unittest.TestCase):
         df = '{"Type":"Images","Reclaimable":"2GB (40%)"}\n{"Type":"Build Cache","Reclaimable":"1.5GB"}'
 
         def docker(argv, **kw):
+            if argv[:3] == ["docker", "buildx", "du"]:   # the build cache's size
+                return core.subprocess.CompletedProcess(argv, 0, "Reclaimable:\t1.5GB\n", "")
             return core.subprocess.CompletedProcess(argv, 0, df, "")
 
         env = core.Env.fake(docker=docker)
@@ -371,7 +386,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rep.segment_of(by["ios-backups"]), "other")
         sim = next(i for i in self.res.items if i.kind == "simdevice")
         self.assertEqual(rep.segment_of(sim), "sim")
-        extras = {"sim_devices": 10, "android_sdk": 20, "android_avd": 5, "gradle_modules": 7}
+        extras = {"sim_devices": 10, "android_sdk": 20, "android_avd": 5}
         segs = rep.disk_map(self.res, extras)
         self.assertEqual([s["id"] for s in segs], [i for i, _ in rep.SEGMENTS])
         self.assertEqual(sum(s["bytes"] for s in segs), self.res.total_bytes)
@@ -432,7 +447,14 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(set(ex), set(ZERO))
         self.assertEqual(ex["android_sdk"], 0)
         self.assertEqual(ex["sim_devices"], 0)
-        self.assertGreater(ex["gradle_modules"], 0)
+
+    def test_disk_map_counts_modules_once(self):
+        mod = next(i for i in self.res.items if i.key == "gradle-modules")
+        mod.size = 12345
+        segs = {s["id"]: s for s in rep.disk_map(self.res, ZERO)}
+        want = sum(i.size or 0 for i in self.res.items if rep.segment_of(i) == "caches")
+        self.assertEqual(segs["caches"]["bytes"], want)
+        self.assertNotIn("gradle_modules", rep.measure_extras(cfg_for(self.home)))
 
 
 class NewSegmentTests(unittest.TestCase):
@@ -474,6 +496,67 @@ class NewSegmentTests(unittest.TestCase):
         self.assertEqual(seg["label"], "Browsers")
         self.assertEqual(p["rows"][0]["segment"], "browsers")
         self.assertEqual(p["rows"][0]["version"], "1.2")
+
+
+class AuditGapSegmentTests(unittest.TestCase):
+    def it(self, key, category, size=100, tier=core.CAUTION, meta=None):
+        return core.Item(key=key, category=category, label=key, tier=tier, kind="path",
+                         size=size, path="/h/" + key.replace(":", "/"), meta=meta or {})
+
+    def result(self, items, total=1000, free=500):
+        return core.ScanResult(items=items, warnings=[], total_bytes=total, free_bytes=free,
+                               xcode_running=False)
+
+    def pair(self, snap=30, wipe=100):
+        s = self.it("avdsnap:P", "Android", snap, meta={"covered_by": "avdwipe:P"})
+        w = self.it("avdwipe:P", "Android", wipe)
+        return s, w
+
+    def test_new_categories_segments(self):
+        want = {"tmp:x": ("Temp", "other"), "pods:a/Pods": ("CocoaPods", "caches"),
+                "venv:a/.venv": ("Python", "caches"), "ndk:26.1": ("Android", "android"),
+                "avdsnap:P": ("Android", "android"), "avdwipe:P": ("Android", "android"),
+                "argos-models": ("AI models", "models"), "argos-cache": ("Cache", "caches"),
+                "projgradle:a/.gradle": ("Gradle", "caches"), "pubcache": ("Flutter", "caches")}
+        for key, (cat, seg) in want.items():
+            self.assertEqual(rep.segment_of(self.it(key, cat)), seg, key)
+
+    def test_reclaim_counts_wipe_once(self):
+        s, w = self.pair()
+        res = self.result([s, w])
+        seg = {x["id"]: x for x in rep.disk_map(res, ZERO)}
+        self.assertEqual(seg["android"]["reclaimable"], 100)
+        self.assertEqual(res.reclaimable(), 100)
+        # Alone, the snapshot row counts: the wipe row is not offered.
+        w.tier = core.PROTECTED
+        self.assertEqual(rep.disk_map(self.result([s, w]), ZERO)[1]["reclaimable"], 30)
+        self.assertEqual(self.result([s, w]).reclaimable(), 30)
+
+    def test_headline_counts_wipe_once(self):
+        s, w = self.pair()
+        res = self.result([s, w])
+        cfg = cfg_for(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, cfg.home, ignore_errors=True)
+        with mock.patch.object(core, "trash_helper", return_value=None):
+            p = rep.scan_payload(res, cfg, "s", 0.1, dict(ZERO))
+        self.assertEqual(p["headline"]["reclaimable"], 100)
+
+    def test_temp_counts_in_other_only(self):
+        t = self.it("tmp:old", "Temp", 70)
+        c = self.it("fixed:x", "Cache", 40, tier=core.SAFE)
+        res = self.result([t, c])
+        seg = {x["id"]: x for x in rep.disk_map(res, ZERO)}
+        self.assertEqual(seg["other"]["reclaimable"], 70)
+        self.assertEqual(seg["caches"]["reclaimable"], 40)
+        self.assertEqual(seg["caches"]["bytes"], 40)
+        # Temp bytes are not taken out of a measured segment, nor added to one.
+        self.assertEqual(seg["other"]["bytes"], 500 - 40)
+        self.assertEqual(sum(x["reclaimable"] for x in seg.values()), 110)
+        # The Downloads info row stays out of the reclaim.
+        d = self.it("downloads", "Downloads", 900, tier=core.REVIEW)
+        d.kind = "info"
+        seg = {x["id"]: x for x in rep.disk_map(self.result([t, d]), ZERO)}
+        self.assertEqual(seg["other"]["reclaimable"], 70)
 
 
 if __name__ == "__main__":
