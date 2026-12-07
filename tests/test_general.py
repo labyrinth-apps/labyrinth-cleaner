@@ -916,7 +916,7 @@ class DockerTests(GeneralBase):
         d = self.by_key(self.scan(docker=self.docker(record=rec)))
         b, i = d["docker:builder"], d["docker:images"]
         self.assertEqual((b.tier, b.kind, b.size, b.argv),
-                         (core.OPTIN, "docker", 512 * 1000 ** 2, ["docker", "builder", "prune", "-f"]))
+                         (core.OPTIN, "docker", 512 * 1000 ** 2, ["docker", "builder", "prune", "-a", "-f"]))
         self.assertEqual((i.tier, i.kind, i.size, i.argv),
                          (core.CAUTION, "docker", int(1.2 * 1000 ** 3),
                           ["docker", "image", "prune", "-a", "-f"]))
@@ -925,6 +925,74 @@ class DockerTests(GeneralBase):
         self.assertFalse(b.preselect or i.preselect)
         self.assertEqual(rec[0][0], ["docker", "system", "df", "--format", "json"])
         self.assertEqual(rec[0][1]["timeout"], 3)
+
+    def routed(self, df_rows, du_out="", du_code=0, record=None):
+        df = "\n".join(json.dumps(r) for r in df_rows)
+
+        def run(argv, **kw):
+            if record is not None:
+                record.append((argv, kw))
+            if argv[:3] == ["docker", "buildx", "du"]:
+                return subprocess.CompletedProcess(argv, du_code, du_out, "")
+            return subprocess.CompletedProcess(argv, 0, df, "")
+        return run
+
+    DF0 = [{"Type": "Images", "Size": "3GB", "Reclaimable": "1.2GB (35%)"},
+           {"Type": "Containers", "Size": "1MB", "Reclaimable": "0B (0%)"},
+           {"Type": "Build Cache", "Size": "4GB", "Reclaimable": "0B"}]
+
+    def test_builder_size_from_buildx_du(self):
+        rec = []
+        du = "ID\tRECLAIMABLE\tSIZE\nabc\ttrue\t1GB\nReclaimable:\t3.999GB\nTotal:\t3.999GB\n"
+        d = self.by_key(self.scan(docker=self.routed(self.DF0, du, record=rec)))
+        b = d["docker:builder"]
+        self.assertEqual(b.size, 3_999_000_000)
+        self.assertEqual(b.argv, ["docker", "builder", "prune", "-a", "-f"])
+        self.assertIn(["docker", "buildx", "du"], [a for a, _ in rec])
+
+    def test_builder_size_falls_back(self):
+        rows = [dict(r) for r in self.DF0]
+        rows[2]["Reclaimable"] = "512MB"
+        d = self.by_key(self.scan(docker=self.routed(rows, "", du_code=1)))
+        self.assertEqual(d["docker:builder"].size, 512 * 1000 ** 2)
+
+    def test_parse_buildx_reclaimable(self):
+        p = general.parse_buildx_reclaimable
+        self.assertEqual(p("x\nReclaimable:\t3.999GB\nTotal:\t4GB\n"), 3_999_000_000)
+        self.assertIsNone(p("nothing here"))
+        self.assertIsNone(p(""))
+
+    def test_stopped_containers_row(self):
+        rows = [dict(r) for r in self.DF0]
+        rows[1]["Reclaimable"] = "1.114GB (99%)"
+        it = self.by_key(self.scan(docker=self.routed(rows, "", du_code=1)))["docker:containers"]
+        self.assertEqual((it.tier, it.kind, it.size, it.category),
+                         (core.CAUTION, "docker", 1_114_000_000, "Docker"))
+        self.assertEqual(it.warning, general.DOCKER_CONTAINERS_WARNING)
+        self.assertEqual(it.argv, ["docker", "container", "prune", "-f"])
+        self.assertFalse(it.preselect)
+        self.assertEqual(it.cost, general.DOCKER_CONTAINERS_COST)
+
+    def test_no_containers_row_when_zero(self):
+        d = self.by_key(self.scan(docker=self.routed(self.DF0, "", du_code=1)))
+        self.assertNotIn("docker:containers", d)
+
+    def test_validate_accepts_new_argv(self):
+        rows = [dict(r) for r in self.DF0]
+        rows[1]["Reclaimable"] = "1GB"
+        it = self.by_key(self.scan(docker=self.routed(rows, "", du_code=1)))["docker:containers"]
+        core.validate_item(it, self.cfg, env=self.env(docker=self.routed(rows, "", du_code=1)))
+        forged = core.Item(key="docker:containers", category="Docker", label="x", tier=core.CAUTION,
+                           kind="docker", argv=["docker", "system", "prune", "-f"],
+                           warning=general.DOCKER_CONTAINERS_WARNING)
+        # The gate compares against the fresh scan first, so a forged argv is refused as a
+        # changed situation before the exact-argv check is even reached.
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(forged, self.cfg, env=self.env(docker=self.routed(rows)))
+        ok, msg = core.execute_item(forged, self.cfg, env=self.env(docker=self.routed(rows)),
+                                    now=self.now)
+        self.assertFalse(ok)
+        self.assertTrue(msg.startswith("REFUSED"), msg)
 
     def test_docker_size_parser(self):
         p = general.parse_docker_size
@@ -959,12 +1027,13 @@ class DockerTests(GeneralBase):
         ok, msg = core.execute_item(it, self.cfg, runner=general_runner, env=env, now=self.now)
         self.assertTrue(ok, msg)
         self.assertEqual(rec[-1][0], it.argv)
-        self.assertEqual(len(rec), 2)   # the gate's re-scan, then the prune
+        self.assertEqual(len(rec), 3)   # the gate's re-scan (df + buildx du), then the prune
 
     def test_docker_gate_exact_argv(self):
         env = self.env(docker=self.docker())
         for argv in (["docker", "system", "prune", "-a", "--volumes"],
-                     ["docker", "builder", "prune", "-f", "-a"]):
+                     ["docker", "builder", "prune", "-f", "-a"],
+                     ["docker", "builder", "prune", "-f"]):
             forged = core.Item(key="docker:builder", category="Docker", label="x",
                                tier=core.OPTIN, kind="docker", argv=argv)
             ok, msg = core.execute_item(forged, self.cfg, env=env, now=self.now)

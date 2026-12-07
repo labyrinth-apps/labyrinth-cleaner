@@ -56,12 +56,15 @@ BACKUPS_NOTE = "Manage them in Finder → your iPhone → Manage Backups."
 BACKUPS_UNREADABLE = "Size unavailable without Full Disk Access."
 DOCKER_DOWN_NOTE = "Start Docker to see what can be cleaned."
 DOCKER_BUILDER_COST = "The next image build starts from scratch."
+DOCKER_CONTAINERS_COST = "Stopped containers are removed. Starting the project again creates them."
+DOCKER_CONTAINERS_WARNING = "A stopped container can hold data, such as a database. It is gone with the container."
 DOCKER_IMAGES_COST = "Images are downloaded again the next time a container needs them."
 
 TRASH_ARGV = ["osascript", "-e", "with timeout of 3600 seconds",
               "-e", 'tell application "Finder" to empty trash', "-e", "end timeout"]
 DOCKER_ARGV = {
-    "docker:builder": ["docker", "builder", "prune", "-f"],
+    "docker:builder": ["docker", "builder", "prune", "-a", "-f"],
+    "docker:containers": ["docker", "container", "prune", "-f"],
     "docker:images": ["docker", "image", "prune", "-a", "-f"],
 }
 
@@ -401,6 +404,14 @@ def parse_docker_size(text) -> Optional[int]:
         return None
 
 
+def parse_buildx_reclaimable(text: str) -> Optional[int]:
+    """The `Reclaimable:` total line of `docker buildx du`, in bytes. None if absent."""
+    for line in (text or "").splitlines():
+        if line.startswith("Reclaimable:"):
+            return parse_docker_size(line.split(":", 1)[1])
+    return None
+
+
 def _docker_rows(out: str) -> dict:
     """Type -> Reclaimable string, from JSON lines (or one JSON array)."""
     out = out.strip()
@@ -425,9 +436,24 @@ def scan_docker(cfg: core.Config, env: core.Env) -> list:
         return down
     items = []
     if "Build Cache" in rows:
+        size = parse_docker_size(rows["Build Cache"])
+        try:
+            du = env.docker(["docker", "buildx", "du"], capture_output=True, text=True,
+                            timeout=DOCKER_TIMEOUT)
+            if du.returncode == 0:
+                exact = parse_buildx_reclaimable(du.stdout)
+                if exact is not None:
+                    size = exact
+        except Exception:
+            pass
         items.append(Item(key="docker:builder", category="Docker", label="Docker build cache",
                           tier=OPTIN, kind="docker", argv=list(DOCKER_ARGV["docker:builder"]),
-                          size=parse_docker_size(rows["Build Cache"])))
+                          size=size))
+    csize = parse_docker_size(rows.get("Containers", ""))
+    if csize:
+        items.append(Item(key="docker:containers", category="Docker", label="Stopped Docker containers",
+                          tier=CAUTION, kind="docker", argv=list(DOCKER_ARGV["docker:containers"]),
+                          size=csize, warning=DOCKER_CONTAINERS_WARNING))
     if "Images" in rows:
         items.append(Item(key="docker:images", category="Docker", label="Unused Docker images",
                           tier=CAUTION, kind="docker", argv=list(DOCKER_ARGV["docker:images"]),

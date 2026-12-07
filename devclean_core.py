@@ -1371,6 +1371,8 @@ def cost_for(it: Item) -> tuple:
         return "FINAL", _general().TRASH_COST
     if it.key == "docker:builder":
         return "~5 MIN", _general().DOCKER_BUILDER_COST
+    if it.key == "docker:containers":
+        return "~1 MIN", _general().DOCKER_CONTAINERS_COST
     if it.key == "docker:images":
         return f"{human(it.size)} DL", _general().DOCKER_IMAGES_COST
     if it.key == "brew:cleanup":
@@ -1440,6 +1442,8 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         restore = "Can't be undone."
     elif it.key == "docker:builder":
         restore = "Rebuilt by the next image build."
+    elif it.key == "docker:containers":
+        restore = "Run the project again (for example `docker compose up`)."
     elif it.key == "docker:images":
         restore = "Downloaded again the next time a container needs them."
     elif it.key.startswith("brew:pkg:"):
