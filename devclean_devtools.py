@@ -14,7 +14,8 @@ first":
 - `avdwipe:<name>`: what Android Studio's Wipe Data removes, as one `rm -rf` of the names
   that exist. The snapshot row is inside it (`covered_by`): ticking both deletes once.
 
-Both are held back while that emulator runs, and when the app can't tell (fail closed).
+Both are held back while that emulator runs, and when the app can't tell (fail closed):
+`ps` fails, or a running emulator's name is not one any folder here answers to.
 
 Leftover temp folders (`tmp:<entry name>`, "Check first"): the top-level entries of
 cfg.tmp_root (/private/tmp on the real home) that are the user's own, not a symlink, and
@@ -73,12 +74,17 @@ COVER_FAILED_MESSAGE = "Not deleted: {label} didn't go through"
 
 TMP_MIN_AGE = 2 * 86400         # nothing inside changed for this long
 TMP_MAX_ENTRIES = 50_000        # a bigger entry isn't walked to the end, so it isn't offered
+TMP_SCAN_DEADLINE = 10          # seconds for the whole temp scan; the rest isn't offered
+TMP_DEADLINE_WARNING = ("Stopped checking leftover temp folders after 10 seconds; "
+                        "some were not checked.")
 TMP_COST = "Leftover files from tools and scripts. Something that is still using it may fail."
 TMP_RESTORE = "Can't be restored. The tool that made it creates it again if it needs it."
 
 NDK_COST = "A project that needs this NDK downloads it again on its next build."
 NDK_RESTORE = "Download it again in Android Studio \u203a SDK Manager, or the next build does."
 FVM_COST = "The Flutter SDK has to be installed again before a project that uses it builds."
+FVM_GLOBAL_NOTE = "your global Flutter (`fvm global`)"
+FVM_GLOBAL_WARNING = "`flutter` on your PATH stops working until you run `fvm global` again."
 PUB_COST = "Packages download again on the next `flutter pub get`."
 DARTSERVER_COST = "The editor rebuilds it, slower the first time."
 ARGOS_MODELS_COST = "Offline translation stops working until the language packages are installed again."
@@ -250,6 +256,11 @@ def scan_avds(cfg, env, sizes: bool = True) -> list:
         unknown = False
     except Exception:
         running, unknown = set(), True
+    # A running name that no folder here answers to (no .ini, or an .ini pointing elsewhere:
+    # the emulator may fall back to its path.rel) could be any of them: hold them all.
+    mapped = {n.casefold() for names in folders.values() for n in names}
+    if running - mapped:
+        unknown = True
     outside = {n.casefold() for n in outside}
     items = []
     for folder in sorted(folders):
@@ -363,10 +374,14 @@ def tmp_check(path: str, root_dev: int, now: float) -> Optional[tuple]:
     return total, newest
 
 
-def scan_tmp(cfg, env, now: float, only: Optional[str] = None) -> list:
+def scan_tmp(cfg, env, now: float, only: Optional[str] = None,
+             warnings: Optional[list] = None, clock=None) -> list:
     """One "Check first" row per top-level entry of the temp root that is the user's, not a
     symlink, and passes tmp_check. Size and mtime come from that walk (no du afterwards).
-    `only`: just the entry with that name (the gate's rescan), still found by listing."""
+    `only`: just the entry with that name (the gate's rescan), still found by listing.
+    The whole scan stops after TMP_SCAN_DEADLINE seconds of `clock` (time.monotonic): the
+    entries not checked yet aren't offered, and one TMP_DEADLINE_WARNING goes to `warnings`.
+    The rescan of one entry has no deadline (it walks that entry only)."""
     root = _tmp_root(cfg)
     if root is None:
         return []
@@ -376,10 +391,16 @@ def scan_tmp(cfg, env, now: float, only: Optional[str] = None) -> list:
         uid = env.user_uid()
     except Exception:
         return []
+    clock = clock or time.monotonic
+    start = clock()
     items = []
     for name in names:
         if only is not None and name != only:
             continue
+        if only is None and clock() - start > TMP_SCAN_DEADLINE:
+            if warnings is not None:
+                warnings.append(TMP_DEADLINE_WARNING)
+            break
         path = os.path.join(root, name)
         try:
             st = os.lstat(path)
@@ -610,7 +631,7 @@ def scan_ndk(cfg, env, pins: Optional[PinFinder]) -> list:
 
 def scan_dart(cfg, env, pins: Optional[PinFinder]) -> list:
     """The pub package cache (hosted and git only), the Dart analysis cache and each fvm
-    Flutter version."""
+    Flutter version (the one `fvm global` points at warns that `flutter` stops working)."""
     items = []
     pub = os.path.join(cfg.home, ".pub-cache")
     folders = [os.path.join(pub, n) for n in PUB_FOLDERS if _real_folder(os.path.join(pub, n))]
@@ -624,6 +645,9 @@ def scan_dart(cfg, env, pins: Optional[PinFinder]) -> list:
                           tier=core.SAFE, path=driver, preselect=True,
                           note="the editor rebuilds it"))
     versions = os.path.join(cfg.home, "fvm", "versions")
+    # `fvm global` points ~/fvm/default at one version: read from the filesystem, so the
+    # gate's rescan (no pins) warns the same.
+    default = os.path.realpath(os.path.join(cfg.home, "fvm", "default"))
     if _real_folder(versions):
         try:
             names = sorted(os.listdir(versions), key=lambda n: (core.version_key(n), n))
@@ -631,13 +655,17 @@ def scan_dart(cfg, env, pins: Optional[PinFinder]) -> list:
             names = []
         for name in names:
             path = os.path.join(versions, name)
-            if not _real_folder(path):
+            if not FVM_VERSION_RE.match(name) or not _real_folder(path):
                 continue
             projects = sorted((pins.fvm_pins if pins else {}).get(name, ()))
             note = ("used by " + ", ".join(projects)) if projects else (
                 "no project pins it" if pins is not None else "")
+            warning = ""
+            if path == default:
+                note = FVM_GLOBAL_NOTE + ("; " + note if projects else "")
+                warning = FVM_GLOBAL_WARNING
             items.append(Item(key=f"fvm:{name}", category=FLUTTER, label=f"Flutter {name} (fvm)",
-                              tier=CAUTION, path=path, note=note))
+                              tier=CAUTION, path=path, note=note, warning=warning))
     return items
 
 
@@ -665,9 +693,10 @@ def scan_argos(cfg) -> list:
 
 
 def allowed_path(real: str, cfg) -> bool:
-    """The gate's list for these areas, exactly: a folder directly in `<sdk>/ndk`,
-    `<sdk>/ndk-bundle`, ~/.pub-cache/hosted and /git, ~/.dartServer/.analysis-driver, a
-    folder directly in ~/fvm/versions, and the two argos-translate folders. Never
+    """The gate's list for these areas, exactly: a folder directly in `<sdk>/ndk` named like
+    an NDK version (NDK_NAME_RE), `<sdk>/ndk-bundle`, ~/.pub-cache/hosted and /git,
+    ~/.dartServer/.analysis-driver, a folder directly in ~/fvm/versions named like a version
+    (FVM_VERSION_RE), and the two argos-translate folders. Never
     ~/.pub-cache itself, bin, global_packages or credentials.json. `real` is the realpath
     (validate_path checked no symlink is on the way)."""
     if os.path.islink(real) or not os.path.isdir(real) or os.path.realpath(real) != real:
@@ -678,8 +707,12 @@ def allowed_path(real: str, cfg) -> bool:
     exact |= {os.path.join(home, ".pub-cache", n) for n in PUB_FOLDERS}
     if real in exact:
         return True
-    parents = (os.path.join(sdk, "ndk"), os.path.join(home, "fvm", "versions"))
-    return os.path.dirname(real) in parents and bool(os.path.basename(real))
+    parent, base = os.path.dirname(real), os.path.basename(real)
+    if parent == os.path.join(sdk, "ndk"):
+        return bool(NDK_NAME_RE.match(base))
+    if parent == os.path.join(home, "fvm", "versions"):
+        return bool(FVM_VERSION_RE.match(base))
+    return False
 
 
 def validate_fresh(it: Item, fresh: Item) -> None:

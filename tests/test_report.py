@@ -43,6 +43,19 @@ class ModelsSegmentTests(unittest.TestCase):
         self.assertEqual(seg["models"]["bytes"], hf.size + f.size)
         self.assertEqual(seg["caches"]["bytes"], 0)
 
+    def test_project_extras_named_by_the_project_above_ios_or_android(self):
+        def extra(key, cat, project, name, tier=core.OPTIN):
+            d = "/h/Documents/Projects/" + project
+            return core.Item(key=f"{key}:Documents/Projects/{project}/{name}", category=cat,
+                             label=f"{project}/{name}", tier=tier, path=f"{d}/{name}",
+                             size=10, project=project, meta={"project_dir": d})
+        items = [extra("pods", "CocoaPods", "shop/ios", "Pods"),
+                 extra("projgradle", "Gradle", "shop/android", ".gradle", core.SAFE),
+                 extra("pods", "CocoaPods", "ios", "Pods"),
+                 extra("venv", "Python", "tools/spike", ".venv")]
+        labels = sorted(r["label"] for r in rep.build_rows(items, "/h"))
+        self.assertEqual(labels, ["ios · Pods", "shop · .gradle", "shop · Pods", "spike · .venv"])
+
     def test_model_rows_are_separate(self):
         rows = rep.build_rows(list(self.items()), "/h")
         self.assertEqual(len(rows), 2)
@@ -357,6 +370,8 @@ class ReportTests(unittest.TestCase):
         df = '{"Type":"Images","Reclaimable":"2GB (40%)"}\n{"Type":"Build Cache","Reclaimable":"1.5GB"}'
 
         def docker(argv, **kw):
+            if argv[:3] == ["docker", "buildx", "du"]:   # the build cache's size
+                return core.subprocess.CompletedProcess(argv, 0, "Reclaimable:\t1.5GB\n", "")
             return core.subprocess.CompletedProcess(argv, 0, df, "")
 
         env = core.Env.fake(docker=docker)

@@ -17,6 +17,8 @@ from devclean_core import CAUTION, OPTIN, PROTECTED, SAFE, Item
 OWN_CACHE = "com.labyrinth-apps.cleaner"
 LOG_MIN_AGE_DAYS = 7
 DOCKER_TIMEOUT = 3
+# `docker buildx du` takes several seconds when the builder is cold (5.4 s measured).
+DOCKER_BUILDX_TIMEOUT = 15
 RUNNING_APPS_WARNING = "couldn't list running apps; app caches are not offered"
 UNKNOWN_CACHE_WARNING = "macOS or a background tool may use this cache."
 SIGNIN_WARNING = "It may hold sign-in data. Deleting it can sign you out."
@@ -436,16 +438,16 @@ def scan_docker(cfg: core.Config, env: core.Env) -> list:
         return down
     items = []
     if "Build Cache" in rows:
-        size = parse_docker_size(rows["Build Cache"])
+        # The size comes from `docker buildx du` only: `system df` can say 0 B for a full
+        # cache. When buildx fails (timeout, error, exit code, no total line) it's unknown.
+        size = None
         try:
             du = env.docker(["docker", "buildx", "du"], capture_output=True, text=True,
-                            timeout=DOCKER_TIMEOUT)
+                            timeout=DOCKER_BUILDX_TIMEOUT)
             if du.returncode == 0:
-                exact = parse_buildx_reclaimable(du.stdout)
-                if exact is not None:
-                    size = exact
+                size = parse_buildx_reclaimable(du.stdout)
         except Exception:
-            pass
+            size = None
         items.append(Item(key="docker:builder", category="Docker", label="Docker build cache",
                           tier=OPTIN, kind="docker", argv=list(DOCKER_ARGV["docker:builder"]),
                           size=size))

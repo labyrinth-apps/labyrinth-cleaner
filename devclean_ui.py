@@ -322,6 +322,16 @@ class UIServer:
                 with self._lock:
                     if entry["status"] != "pending":
                         continue          # already done in the Finder request below
+                    if it.key in covered:
+                        ce, ci = pair_of[it.meta["covered_by"]]
+                        if ce["status"] not in ("pending", "running", "cancelled"):
+                            # Its cover already ran (also when Stop came after it): this
+                            # row went with it, or failed with it.
+                            ok, msg = core.covered_outcome(ci, ce["status"] == "done")
+                            self._finish(entry, it, ok, msg)
+                            if ok:
+                                entry["message"] = msg          # "Included in ..."
+                            continue
                     if self._cancel.is_set():
                         entry["status"] = "cancelled"
                         entry["message"] = "Stopped before this one started"

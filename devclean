@@ -257,7 +257,13 @@ def main(argv=None):
     # Command lines carry nothing but the command: zsh has INTERACTIVE_COMMENTS
     # off by default, so a trailing "# note" would become extra rm arguments.
     # Trash items have no command: only the trash helper (the app's tool) can move them.
-    commands = [it.command for it in chosen if it.command and it.kind not in core.TRASH_KINDS]
+    # A row another chosen row deletes (an emulator's snapshots in its wipe data) runs no
+    # command of its own: say where it is included.
+    covered = core.covered_keys(chosen)
+    by_key = {i.key: i for i in chosen}
+    commands = [f"(included in {by_key[it.meta['covered_by']].label})" if it.key in covered
+                else it.command
+                for it in chosen if it.command and it.kind not in core.TRASH_KINDS]
     if commands:
         print("\nCommands:")
         for cmd in commands:

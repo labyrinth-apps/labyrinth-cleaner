@@ -134,6 +134,15 @@ def _row(rid, group, members, label, path):
     }
 
 
+def _project_name(project: str) -> str:
+    """The project's folder name; for an `ios` or `android` folder (Pods, a project .gradle)
+    the folder above it, the app it belongs to."""
+    parts = project.split(os.sep)
+    if len(parts) > 1 and parts[-1] in ("ios", "android"):
+        return parts[-2]
+    return parts[-1]
+
+
 def build_rows(items: list, home: str) -> list:
     rows, projects = [], {}
     for it in items:
@@ -151,7 +160,7 @@ def build_rows(items: list, home: str) -> list:
     for (group, project_dir), members in projects.items():
         members.sort(key=_artifact_index)
         names = " + ".join(os.path.basename(m.path) for m in members)
-        label = f"{os.path.basename(members[0].project)} · {names}"
+        label = f"{_project_name(members[0].project)} · {names}"
         rid = f"{group}:{os.path.relpath(project_dir, home)}"
         rows.append(_row(rid, group, members, label, _tilde(project_dir, home)))
     rows.sort(key=lambda r: (GROUP_ORDER[r["group"]], -(r["size"] or 0), r["label"]))

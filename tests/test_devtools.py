@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -23,7 +24,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import devclean_core as core  # noqa: E402
 import devclean_devtools as devtools  # noqa: E402
 from test_devclean import cfg_for, write  # noqa: E402
-from test_ui_server import PAGE_HARNESS, Recorder, ServerTestCase  # noqa: E402
+from test_ui_server import PAGE_HARNESS, Blocking, Recorder, ServerTestCase  # noqa: E402
 
 SNAPSHOT_COST = "The emulator starts from a cold boot next time. Its apps and data stay."
 WIPE_COST = ("Like a factory reset: installed apps, logins and files on the emulator are gone. "
@@ -163,6 +164,29 @@ class RowTests(AvdTestCase):
         self.assertEqual(items["avdwipe:Pixel"].tier, core.PROTECTED)
         self.assertEqual(items["avdsnap:Pixel"].tier, core.PROTECTED)
         self.assertTrue(items["avdwipe:TV"].offerable)
+
+    def test_running_name_not_mapped_to_a_folder_holds_every_row(self):
+        # Foo.avd has no .ini; Bar.ini points at a folder that is gone, so the emulator may
+        # fall back to its path.rel and use any folder. A running "Bar" holds every row.
+        write(os.path.join(self.avd, "Foo.avd", "userdata-qemu.img"), "u" * 100)
+        write(os.path.join(self.avd, "Bar.ini"),
+              f"path={os.path.join(self.home, 'stale', 'Bar.avd')}\npath.rel=avd/Foo.avd\n")
+        for running in ({"Bar"}, {"Ghost"}):
+            items = self.scanned(self.env(lambda running=running: running))
+            avd = {k: i for k, i in items.items() if k.startswith(("avdsnap:", "avdwipe:"))}
+            self.assertIn("avdwipe:Foo", avd)
+            self.assertEqual([k for k, i in avd.items() if i.offerable], [], running)
+            for it in avd.values():
+                self.assertEqual(it.note, "Couldn't tell whether this emulator is running.")
+        # At delete time too: the scan saw nothing running, then "Bar" starts.
+        it = self.scanned()["avdwipe:Foo"]
+        self.assertTrue(it.offerable)
+        run = Recorder()
+        ok, msg = core.execute_item(it, self.cfg, core.NoSimctl(), runner=run,
+                                    env=self.env(lambda: {"Bar"}))
+        self.assertFalse(ok)
+        self.assertIn("Couldn't tell whether this emulator is running.", msg)
+        self.assertEqual(run.calls, [])
 
     def test_avd_outside_dir_not_offered(self):
         ext = os.path.join(self.home, "elsewhere", "Ext.avd")
@@ -484,6 +508,76 @@ class PageJobTests(ServerTestCase):
             srv.env = dataclasses.replace(srv.env, running_avds=lambda: {"Pixel"})
         self.assertEqual(run.calls, [])
 
+    def test_stop_after_the_wipe_ran_reports_its_snapshots_included(self):
+        # The wipe runs first; Stop comes while it runs. Its snapshots went with it.
+        blocking = Blocking()
+        srv = self.start(sim=core.NoSimctl(), runner=blocking)
+        p = self.scan()
+        status, data = self.clean(p["scan_id"], ["avdwipe:Pixel", "avdsnap:Pixel"])
+        self.assertEqual(status, 200, data)
+        self.assertTrue(blocking.started.wait(5))
+        stopper = threading.Thread(target=srv.finish_jobs)
+        stopper.start()
+        deadline = time.monotonic() + 5
+        while not srv._cancel.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(srv._cancel.is_set())
+        blocking.release.set()
+        stopper.join(10)
+        self.assertFalse(stopper.is_alive())
+        job = self.req("GET", f"/api/job/{data['job_id']}")[1]
+        by = {i["key"]: i for i in job["items"]}
+        self.assertEqual(by["avdwipe:Pixel"]["status"], "done")
+        self.assertEqual(by["avdsnap:Pixel"]["status"], "done")
+        self.assertEqual(by["avdsnap:Pixel"]["message"], "Included in Pixel: wipe data")
+
+    def test_stop_before_either_ran_cancels_both(self):
+        # Something else runs first; Stop comes before the emulator rows start.
+        blocking = Blocking()
+        write(os.path.join(self.home, ".npm", "_cacache", "x"), "x")
+        srv = self.start(sim=core.NoSimctl(), runner=blocking)
+        p = self.scan()
+        status, data = self.clean(p["scan_id"], ["npm-cache", "avdwipe:Pixel", "avdsnap:Pixel"])
+        self.assertEqual(status, 200, data)
+        self.assertTrue(blocking.started.wait(5))
+        stopper = threading.Thread(target=srv.finish_jobs)
+        stopper.start()
+        deadline = time.monotonic() + 5
+        while not srv._cancel.is_set() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(srv._cancel.is_set())
+        blocking.release.set()
+        stopper.join(10)
+        job = self.req("GET", f"/api/job/{data['job_id']}")[1]
+        by = {i["key"]: i for i in job["items"]}
+        self.assertEqual(by["avdwipe:Pixel"]["status"], "cancelled")
+        self.assertEqual(by["avdsnap:Pixel"]["status"], "cancelled")
+        self.assertTrue(os.path.isdir(os.path.join(self.home, ".android/avd/Pixel.avd/snapshots")))
+
+
+class CliCoveredTests(unittest.TestCase):
+    """The CLI's command list: a covered row prints where it is included, not its rm."""
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="devclean-avd-cli-"))
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        make_avds(self.home)
+
+    def test_commands_list_names_the_cover(self):
+        from test_devclean import CLI
+        r = subprocess.run([sys.executable, CLI, "--home", self.home, "--min-size", "0",
+                            "--dry-run", "--select", "all"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, env={**os.environ, "NO_COLOR": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        cmds = r.stdout.split("Commands:")[1].split("\n\n")[0].splitlines()
+        snap = os.path.join(self.home, ".android/avd/Pixel.avd/snapshots")
+        self.assertIn("(included in Pixel: wipe data)", cmds)
+        wipe = [c for c in cmds if "userdata-qemu.img" in c and "Pixel.avd" in c]
+        self.assertEqual(len(wipe), 1, cmds)
+        self.assertIn(snap, wipe[0])
+        self.assertFalse([c for c in cmds if c.startswith("rm ") and c.rstrip("'").endswith(snap)],
+                         cmds)
+
 
 SUM_TAIL = r"""
 ;(async () => {
@@ -702,6 +796,43 @@ class TmpRowTests(TmpTestCase):
             self.assertEqual(set(self.rows()), {"tmp:control"})
         self.assertEqual(devtools.TMP_MAX_ENTRIES, 50_000)
         self.assertEqual(devtools.TMP_MIN_AGE, 2 * 86400)
+
+    TMP_DEADLINE_WARNING = ("Stopped checking leftover temp folders after 10 seconds; "
+                            "some were not checked.")
+
+    def test_scan_stops_at_the_deadline_with_one_warning(self):
+        for n in ("a", "b", "c", "d"):
+            self.folder(n)
+        ticks = iter([0.0, 1.0, 5.0, 10.5, 11.0, 12.0, 13.0])
+        warnings = []
+        rows = devtools.scan_tmp(self.cfg, core.Env.fake(), NOW, warnings=warnings,
+                                 clock=lambda: next(ticks))
+        self.assertEqual([i.key for i in rows], ["tmp:a", "tmp:b"])
+        self.assertEqual(warnings, [self.TMP_DEADLINE_WARNING])
+        self.assertEqual(devtools.TMP_SCAN_DEADLINE, 10)
+
+    def test_scan_within_the_deadline_adds_no_warning(self):
+        self.folder("a")
+        warnings = []
+        rows = devtools.scan_tmp(self.cfg, core.Env.fake(), NOW, warnings=warnings,
+                                 clock=lambda: 0.0)
+        self.assertEqual([i.key for i in rows], ["tmp:a"])
+        self.assertEqual(warnings, [])
+
+    def test_full_scan_reports_the_deadline(self):
+        self.folder("a")
+        with mock.patch.object(devtools, "TMP_SCAN_DEADLINE", -1):
+            res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False,
+                            env=core.Env.fake(), now=NOW)
+        self.assertNotIn("tmp:a", {i.key for i in res.items})
+        self.assertEqual(res.warnings.count(self.TMP_DEADLINE_WARNING), 1)
+
+    def test_rescan_of_one_entry_ignores_the_deadline(self):
+        self.folder("a")
+        it = self.scanned()["tmp:a"]
+        with mock.patch.object(devtools, "TMP_SCAN_DEADLINE", -1):
+            fresh = core.rescan_item(it, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        self.assertIsNotNone(fresh)
 
     def test_missing_or_symlinked_root_lists_nothing(self):
         self.folder("build-1")
@@ -1045,6 +1176,46 @@ class NdkTests(DartToolsTestCase):
             with self.assertRaises(core.UnsafeTarget, msg=bad):
                 core.validate_path(bad, self.cfg)
 
+    def test_two_ndks_cleaned_together(self):
+        # Newest largest: picked by size, it comes first. The older one must not become
+        # "the newest" (a warning the user never saw) before its own delete.
+        self.ndk("27.0.12077973", self.VER)
+        write(os.path.join(self.sdk, "ndk", self.VER, "big"), "x" * 20000)
+        write(os.path.join(self.sdk, "ndk-bundle", "x"), "x")
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        rows = sorted((i for i in res.items if i.key.startswith("ndk:")),
+                      key=lambda i: -(i.size or 0))
+        self.assertEqual(rows[0].key, "ndk:" + self.VER)
+        order = core.execution_order(rows)
+        self.assertEqual([i.key for i in order],
+                         ["ndk:ndk-bundle", "ndk:27.0.12077973", "ndk:" + self.VER])
+        out = list(core.execute_items(order, self.cfg, core.NoSimctl(), runner=core.fixture_runner,
+                                      env=core.Env.fake(), now=NOW))
+        self.assertEqual([(i.key, ok) for i, ok, _ in out], [(i.key, True) for i in order],
+                         [m for _, _, m in out])
+        self.assertFalse(os.path.exists(os.path.join(self.sdk, "ndk", self.VER)))
+
+    def test_gate_needs_an_ndk_version_name(self):
+        for name in ("anything-here", ".hidden", "_x"):
+            os.makedirs(os.path.join(self.sdk, "ndk", name))
+            with self.assertRaises(core.UnsafeTarget, msg=name):
+                core.validate_path(os.path.join(self.sdk, "ndk", name), self.cfg)
+        self.ndk("27.0.12077973", "26.1.10909125-beta1")
+        for name in ("27.0.12077973", "26.1.10909125-beta1"):
+            p = os.path.join(self.sdk, "ndk", name)
+            self.assertEqual(core.validate_path(p, self.cfg), p)
+
+    def test_gate_refuses_sdk_inside_documents(self):
+        docs_sdk = self.p("Documents", "sdk")
+        write(os.path.join(docs_sdk, "ndk", self.VER, "source.properties"), "x")
+        os.makedirs(self.p("Library", "Android"))
+        os.symlink(docs_sdk, self.p("Library", "Android", "sdk"))
+        cfg = core.Config(home=self.home, project_roots=(self.projects,))
+        self.assertEqual(cfg.android_sdk, docs_sdk)
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(os.path.join(docs_sdk, "ndk", self.VER), cfg)
+
     def test_gate_refuses_symlinked_ndk(self):
         self.ndk(self.VER)
         os.makedirs(self.p("Downloads", "x"))
@@ -1126,6 +1297,50 @@ class DartTests(DartToolsTestCase):
                     self.p("fvm", "versions", "3.47.6", "bin")):
             with self.assertRaises(core.UnsafeTarget):
                 core.validate_path(bad, self.cfg)
+
+    GLOBAL_NOTE = "your global Flutter (`fvm global`)"
+    GLOBAL_WARNING = "`flutter` on your PATH stops working until you run `fvm global` again."
+
+    def test_fvm_global_version_warns(self):
+        write(self.p("fvm", "versions", "3.47.6", "bin", "flutter"), "x")
+        write(self.p("fvm", "versions", "3.40.0", "bin", "flutter"), "x")
+        os.symlink(self.p("fvm", "versions", "3.47.6"), self.p("fvm", "default"))
+        rows = self.rows(self.pins())
+        g = rows["fvm:3.47.6"]
+        self.assertEqual(g.note, self.GLOBAL_NOTE)
+        self.assertEqual(g.warning, self.GLOBAL_WARNING)
+        self.assertEqual((g.tier, g.preselect), (core.CAUTION, False))
+        self.assertEqual(rows["fvm:3.40.0"].warning, "")
+        # The rescan reads the filesystem, not the pins: same warning, so the gate passes.
+        fresh = {i.key: i for i in devtools.scan_dart(self.cfg, core.Env.fake(), None)}
+        self.assertEqual(fresh["fvm:3.47.6"].warning, self.GLOBAL_WARNING)
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        row = next(i for i in res.items if i.key == "fvm:3.47.6")
+        self.assertEqual(row.warning, self.GLOBAL_WARNING)
+        core.validate_item(row, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        # A row scanned before `fvm global` pointed here is refused: a new warning.
+        old = next(i for i in res.items if i.key == "fvm:3.40.0")
+        os.remove(self.p("fvm", "default"))
+        os.symlink(self.p("fvm", "versions", "3.40.0"), self.p("fvm", "default"))
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(old, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+
+    def test_fvm_global_and_pinned_note(self):
+        write(self.p("fvm", "versions", "3.47.6", "bin", "flutter"), "x")
+        os.symlink(self.p("fvm", "versions", "3.47.6"), self.p("fvm", "default"))
+        write(self.p("Documents", "Projects", "habits", ".fvmrc"), json.dumps({"flutter": "3.47.6"}))
+        self.assertEqual(self.rows(self.pins())["fvm:3.47.6"].note,
+                         self.GLOBAL_NOTE + "; used by habits")
+
+    def test_fvm_gate_needs_a_version_name(self):
+        write(self.p("fvm", "versions", "3.47.6", "bin", "flutter"), "x")
+        write(self.p("fvm", "versions", "-odd", "bin", "flutter"), "x")
+        self.assertNotIn("fvm:-odd", self.rows())
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(self.p("fvm", "versions", "-odd"), self.cfg)
+        p = self.p("fvm", "versions", "3.47.6")
+        self.assertEqual(core.validate_path(p, self.cfg), p)
 
     def test_fvm_pin_names_every_project(self):
         write(self.p("fvm", "versions", "3.47.6", "bin", "flutter"), "x")

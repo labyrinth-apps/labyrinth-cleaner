@@ -359,6 +359,31 @@ class ProjectExtrasTests(unittest.TestCase):
         self.assertEqual(core.cost_for(it), ("~2 MIN", "Gradle rebuilds it"))
         self.assertIn("Gradle build", core.explain_for(it, self.home)[1])
 
+    JDK_WARNING = ("Android Studio's Gradle JDK choice for this project is stored here; "
+                   "you may need to pick it again.")
+
+    def test_project_gradle_with_stored_jdk_choice_is_check_first(self):
+        write(os.path.join(self.root, "svc/settings.gradle.kts"))
+        write(os.path.join(self.root, "svc/.gradle/config.properties"),
+              "java.home=/Library/Java/JavaVirtualMachines/x/Contents/Home\n")
+        write(os.path.join(self.root, "plain/settings.gradle"))
+        write(os.path.join(self.root, "plain/.gradle/x"))
+        items = self.items()
+        it = items["projgradle:Documents/Projects/svc/.gradle"]
+        self.assertEqual((it.tier, it.preselect, it.category), (core.CAUTION, False, "Gradle"))
+        self.assertEqual(it.warning, self.JDK_WARNING)
+        plain = items["projgradle:Documents/Projects/plain/.gradle"]
+        self.assertEqual((plain.tier, plain.preselect, plain.warning), (core.SAFE, True, ""))
+        # The gate's rescan sees the same row.
+        env = core.Env.fake()
+        fresh = core.rescan_item(it, self.cfg, core.NoSimctl(), env)
+        self.assertEqual((fresh.tier, fresh.warning), (core.CAUTION, self.JDK_WARNING))
+        core.validate_item(it, self.cfg, core.NoSimctl(), env)
+        # A row scanned before the choice was stored is refused: a warning it didn't show.
+        write(os.path.join(self.root, "plain/.gradle/config.properties"), "java.home=x\n")
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(plain, self.cfg, core.NoSimctl(), env)
+
     def test_markers_required(self):
         paths = [os.path.join(self.root, "a/.venv/x"), os.path.join(self.root, "b/ios/Pods/x"),
                  os.path.join(self.root, "c/.gradle/x")]

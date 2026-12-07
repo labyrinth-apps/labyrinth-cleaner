@@ -54,6 +54,8 @@ GRADLE_PROJECT_MARKERS = ("settings.gradle", "settings.gradle.kts", "build.gradl
 EXTRA_NOTES = {"pods": "needs `pod install` again",
                "venv": "needs its packages installed again (for example `uv sync` or `pip install`)",
                "projgradle": "Gradle rebuilds it"}
+PROJGRADLE_JDK_WARNING = ("Android Studio's Gradle JDK choice for this project is stored here; "
+                          "you may need to pick it again.")
 
 GRADLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)+(?:-[\w.]+)?$")
 DEVICE_SUPPORT_RE = re.compile(
@@ -753,10 +755,14 @@ def _extra_items(cfg: Config, root: str, d: str, filenames=None) -> list:
         t = os.path.join(d, name)
         if not os.path.isdir(t) or os.path.islink(t) or not extra_marker_ok(d, name):
             continue
+        warning = ""
+        if prefix == "projgradle" and os.path.isfile(os.path.join(t, "config.properties")):
+            # Android Studio keeps the project's Gradle JDK choice there: Check first.
+            tier, warning = CAUTION, PROJGRADLE_JDK_WARNING
         items.append(Item(key=f"{prefix}:{key_rel}/{name}", category=category,
                           label=f"{rel}/{name}", tier=tier, path=t,
                           note=EXTRA_NOTES[prefix], preselect=(tier == SAFE),
-                          project=rel, meta={"project_dir": d}))
+                          project=rel, meta={"project_dir": d}, warning=warning))
     return items
 
 
@@ -1654,8 +1660,8 @@ def execution_order(items: list) -> list:
     unavailable than were listed), and `finder-trash` last, after the helper's Trash moves
     (they go to Finder in one request). The rest keep their order, except that within a family
     its members are reordered among the positions the family already occupies:
-    simulators before runtimes, runtimes by version ascending, Gradle versions ascending,
-    DeviceSupport entries oldest first per model.
+    simulators before runtimes, runtimes by version ascending, Gradle versions, wrapper
+    distributions and NDK versions ascending, DeviceSupport entries oldest first per model.
     """
     def head(i):
         return {"empty-trash": 0, "simctl-unavailable": 1, "finder-trash": 3}.get(i.kind, 2)
@@ -1669,6 +1675,10 @@ def execution_order(items: list) -> list:
                       lambda i: version_key(i.key[len("gradle:"):]))
     ordered = _refill(ordered, lambda i: "gradlewrap" if i.key.startswith("gradlewrap:") else None,
                       lambda i: (version_key(i.key[len("gradlewrap:"):]), i.key))
+    # NDK versions oldest first (ndk-bundle, never "the newest", before them): deleting the
+    # newest first would make the next one the newest, a warning the user never saw.
+    ordered = _refill(ordered, lambda i: "ndk" if i.key.startswith("ndk:") else None,
+                      lambda i: (i.key != "ndk:ndk-bundle", version_key(i.key[len("ndk:"):]), i.key))
 
     def model(i):
         if not i.key.startswith("devsupport:"):
@@ -1775,7 +1785,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += scan_simulators(cfg, sim)
     items += scan_archives(cfg)
     now = time.time() if now is None else now
-    items += _devtools().scan_tmp(cfg, env, now)
+    items += _devtools().scan_tmp(cfg, env, now, warnings=warnings)
     items += scan_downloads(cfg, env, now)
     g = _general()
     items += g.scan_app_caches(cfg, env, warnings)
@@ -1890,9 +1900,6 @@ def validate_path(path: str, cfg: Config) -> str:
             raise UnsafeTarget(f"inside protected path {d}")
         if within_ci(d, real):
             raise UnsafeTarget(f"contains protected path {d}")
-    # NDK versions, the pub and Dart caches, fvm versions and argos-translate: exact targets.
-    if _devtools().allowed_path(real, cfg):
-        return real
 
     parent, base = os.path.dirname(real), os.path.basename(real)
 
@@ -1955,6 +1962,10 @@ def validate_path(path: str, cfg: Config) -> str:
             return real
     # 4e2. A Hugging Face entry directly in ~/.cache/huggingface/hub (no symlink on the way)
     if _models().allowed_path(real, cfg):
+        return real
+    # 4e3. NDK versions, the pub and Dart caches, fvm versions and argos-translate: exact
+    # targets, after the ~/Documents refusal (an SDK linked into ~/Documents is refused).
+    if _devtools().allowed_path(real, cfg):
         return real
     # 4f. Chromium browsers: only the exact model and cache folder names, never through a
     # symlink, never in System Profile or Guest Profile. (Running browsers: validate_item's

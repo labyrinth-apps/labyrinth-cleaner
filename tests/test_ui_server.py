@@ -764,7 +764,8 @@ class LifecycleTests(ServerTestCase):
         srv.start()
         p = self.scan()
         row = next(r for r in p["rows"] if r["id"] == "docker:builder")
-        self.assertEqual(row["size"], 10 ** 9)
+        # The build cache's size comes from `docker buildx du` only, which the fake refuses.
+        self.assertIsNone(row["size"])
         status, data = self.clean(p["scan_id"], ["docker:builder"])
         job = self.wait_job(data["job_id"])
         self.assertEqual(job["items"][0]["status"], "refused")   # fixture mode never prunes

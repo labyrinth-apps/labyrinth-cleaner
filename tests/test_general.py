@@ -913,7 +913,8 @@ class DockerTests(GeneralBase):
 
     def test_docker_items_from_df_json(self):
         rec = []
-        d = self.by_key(self.scan(docker=self.docker(record=rec)))
+        df = [json.loads(l) for l in DOCKER_DF.splitlines()]
+        d = self.by_key(self.scan(docker=self.routed(df, "Reclaimable:\t512MB\n", record=rec)))
         b, i = d["docker:builder"], d["docker:images"]
         self.assertEqual((b.tier, b.kind, b.size, b.argv),
                          (core.OPTIN, "docker", 512 * 1000 ** 2, ["docker", "builder", "prune", "-a", "-f"]))
@@ -950,11 +951,38 @@ class DockerTests(GeneralBase):
         self.assertEqual(b.argv, ["docker", "builder", "prune", "-a", "-f"])
         self.assertIn(["docker", "buildx", "du"], [a for a, _ in rec])
 
-    def test_builder_size_falls_back(self):
+    def test_builder_size_unknown_when_buildx_du_fails(self):
+        # `docker system df` can say 0 B when the cache is full: on any buildx failure the
+        # size is unknown ("?"), never df's figure.
         rows = [dict(r) for r in self.DF0]
         rows[2]["Reclaimable"] = "512MB"
-        d = self.by_key(self.scan(docker=self.routed(rows, "", du_code=1)))
-        self.assertEqual(d["docker:builder"].size, 512 * 1000 ** 2)
+
+        def raising(exc):
+            def run(argv, **kw):
+                if argv[:3] == ["docker", "buildx", "du"]:
+                    raise exc
+                return self.routed(rows)(argv, **kw)
+            return run
+        cases = {"non-zero exit": self.routed(rows, "Reclaimable:\t3GB\n", du_code=1),
+                 "unparsable": self.routed(rows, "no total here\n"),
+                 "timeout": raising(subprocess.TimeoutExpired(["docker"], 15)),
+                 "exception": raising(OSError("docker went away"))}
+        for name, runner in cases.items():
+            d = self.by_key(self.scan(docker=runner))
+            b = d["docker:builder"]
+            self.assertIsNone(b.size, name)
+            self.assertEqual(b.tier, core.OPTIN, name)
+            self.assertEqual(b.argv, ["docker", "builder", "prune", "-a", "-f"], name)
+            self.assertEqual(d["docker:images"].size, int(1.2 * 1000 ** 3), name)
+
+    def test_buildx_du_has_its_own_timeout(self):
+        rec = []
+        du = "Reclaimable:\t1GB\n"
+        self.scan(docker=self.routed(self.DF0, du, record=rec))
+        timeouts = {tuple(a[:3]): k["timeout"] for a, k in rec}
+        self.assertEqual(timeouts[("docker", "buildx", "du")], 15)
+        self.assertEqual(timeouts[("docker", "system", "df")], 3)
+        self.assertEqual(general.DOCKER_BUILDX_TIMEOUT, 15)
 
     def test_parse_buildx_reclaimable(self):
         p = general.parse_buildx_reclaimable
