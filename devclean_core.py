@@ -43,6 +43,18 @@ PRUNE_DIRS = {"node_modules", ".next", "build", ".dart_tool", ".git", "Pods",
               ".gradle", ".symlinks", ".idea", ".venv", "venv", "DerivedData"}
 MAX_PROJECT_DEPTH = 6
 
+# Pruned folders that are still offered when their marker proves what they are:
+# name -> (key prefix, category, tier). A `.venv` is only one with a `pyvenv.cfg` in it.
+PROJECT_EXTRAS = {"Pods": ("pods", "CocoaPods", OPTIN),
+                  ".venv": ("venv", "Python", OPTIN),
+                  "venv": ("venv", "Python", OPTIN),
+                  ".gradle": ("projgradle", "Gradle", SAFE)}
+GRADLE_PROJECT_MARKERS = ("settings.gradle", "settings.gradle.kts", "build.gradle",
+                          "build.gradle.kts", "gradlew")
+EXTRA_NOTES = {"pods": "needs `pod install` again",
+               "venv": "needs its packages installed again (for example `uv sync` or `pip install`)",
+               "projgradle": "Gradle rebuilds it"}
+
 GRADLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)+(?:-[\w.]+)?$")
 DEVICE_SUPPORT_RE = re.compile(
     r"^(?:(?P<model>[A-Za-z]+\d+,\d+) )?(?P<ver>\d+(?:\.\d+)*) \((?P<build>[^)]+)\)(?: (?P<arch>\S+))?$")
@@ -689,13 +701,50 @@ def find_projects(root: str, warnings: Optional[list] = None, visit: Optional[Ca
             yield dirpath, pub, pkg
 
 
+def extra_marker_ok(parent: str, name: str) -> bool:
+    """True when `parent/name` is a Pods, venv or project .gradle folder by its marker."""
+    if name == "Pods":
+        return os.path.isfile(os.path.join(parent, "Podfile"))
+    if name in (".venv", "venv"):
+        return os.path.isfile(os.path.join(parent, name, "pyvenv.cfg"))
+    if name == ".gradle":
+        return any(os.path.isfile(os.path.join(parent, m)) for m in GRADLE_PROJECT_MARKERS)
+    return False
+
+
+def _extra_items(cfg: Config, root: str, d: str, filenames=None) -> list:
+    """Pods, venv and project .gradle rows of folder `d` (never of a root itself).
+    Read from the filesystem: the walk prunes these names from its folder list."""
+    if os.path.normpath(d) == os.path.normpath(root):
+        return []
+    items = []
+    rel = os.path.relpath(d, root)
+    key_rel = os.path.relpath(d, cfg.home)
+    for name, (prefix, category, tier) in PROJECT_EXTRAS.items():
+        t = os.path.join(d, name)
+        if not os.path.isdir(t) or os.path.islink(t) or not extra_marker_ok(d, name):
+            continue
+        items.append(Item(key=f"{prefix}:{key_rel}/{name}", category=category,
+                          label=f"{rel}/{name}", tier=tier, path=t,
+                          note=EXTRA_NOTES[prefix], preselect=(tier == SAFE),
+                          project=rel, meta={"project_dir": d}))
+    return items
+
+
 def scan_projects(cfg: Config, warnings: Optional[list] = None,
                   visit: Optional[Callable] = None) -> list:
     """Build-folder items of every project under the roots. `visit(root, dirpath, dirnames,
     filenames)`, when given, sees every folder of the same walk (see find_projects)."""
     items, seen = [], set()
     for root in cfg.project_roots:
-        v = (lambda dp, dn, fn, root=root: visit(root, dp, dn, fn)) if visit else None
+        def v(dp, dn, fn, root=root):
+            for it in _extra_items(cfg, root, dp, fn):
+                r = os.path.realpath(it.path)
+                if r not in seen:
+                    seen.add(r)
+                    items.append(it)
+            if visit:
+                visit(root, dp, dn, fn)
         for d, pub, pkg in find_projects(root, warnings, v):
             real = os.path.realpath(d)
             if real in seen:
@@ -1405,6 +1454,8 @@ def cost_for(it: Item) -> tuple:
         return "~1 MIN", "Gradle downloads this version again if a project still uses it."
     if it.key.startswith("gradlejdk:") or it.key == "gradle-jdk-archives":
         return "~2 MIN", "Gradle downloads this Java version again when a project needs it."
+    if it.key.startswith(("pods:", "venv:", "projgradle:")):
+        return "~2 MIN", it.note
     if it.key == "derived-data":
         return "~5 MIN", "Xcode re-indexes and rebuilds."
     if it.category == "Flutter":
@@ -1500,6 +1551,12 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         restore = "Rebuilt automatically by the next build."
     elif it.key.endswith("/node_modules"):
         restore = "Run `npm install` to get it back."
+    elif it.key.startswith("pods:"):
+        restore = "Run `pod install` to get it back."
+    elif it.key.startswith("venv:"):
+        restore = "Recreate it and install its packages again (for example `uv sync`)."
+    elif it.key.startswith("projgradle:"):
+        restore = "Rebuilt automatically by the next Gradle build."
     elif it.key.startswith(("gradle:", "gradlewrap:")):
         restore = "Downloaded again by the next build that needs it."
     elif it.key == "gradle-modules":
@@ -1785,6 +1842,8 @@ def validate_path(path: str, cfg: Config) -> str:
             return real
         if base in WEB_ARTIFACTS and os.path.isfile(os.path.join(parent, "package.json")):
             return real
+        if base in PROJECT_EXTRAS and extra_marker_ok(parent, base):
+            return real
         # A Hugging Face cache entry the project walk reaches (no symlink, prune or depth
         # escape on the way), never one directly in a root.
         if _models().allowed_path(real, cfg):
@@ -1873,7 +1932,8 @@ def _rescan_projects(key: str, cfg: Config, sim, env, now) -> list:
             return []
         pub = os.path.isfile(os.path.join(d, "pubspec.yaml"))
         pkg = os.path.isfile(os.path.join(d, "package.json"))
-        return _project_items(cfg, root, d, pub, pkg)
+        items = _project_items(cfg, root, d, pub, pkg)
+        return items + _extra_items(cfg, root, d)
     return []
 
 
@@ -1928,6 +1988,9 @@ RESCANNERS = {
     "brew:": lambda key, cfg, sim, env, now: _brew().scan_brew(cfg, env, [], sizes=False)[0],
     "flutter:": _rescan_projects,
     "web:": _rescan_projects,
+    "pods:": _rescan_projects,
+    "venv:": _rescan_projects,
+    "projgradle:": _rescan_projects,
     "derived-data": _rescan_fixed,
     "shorebird-cache": _rescan_fixed,
     "gradle-build-cache": _rescan_fixed,

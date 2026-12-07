@@ -319,6 +319,83 @@ class GradleTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class ProjectExtrasTests(unittest.TestCase):
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="devclean-test-"))
+        self.addCleanup(shutil.rmtree, self.home)
+        self.root = os.path.join(self.home, "Documents", "Projects")
+
+    @property
+    def cfg(self):      # built after the fixture folders exist: a missing root is dropped
+        return cfg_for(self.home)
+
+    def items(self):
+        return {i.key: i for i in core.scan_projects(self.cfg)}
+
+    def test_pods_in_expo_ios(self):
+        ios = os.path.join(self.root, "app/packages/mobile/ios")
+        write(os.path.join(ios, "Podfile"))
+        write(os.path.join(ios, "Pods/x"))
+        it = self.items()["pods:Documents/Projects/app/packages/mobile/ios/Pods"]
+        self.assertEqual((it.tier, it.category), (core.OPTIN, "CocoaPods"))
+        self.assertEqual(it.label, "app/packages/mobile/ios/Pods")
+        self.assertEqual(it.meta["project_dir"], ios)
+        self.assertFalse(it.preselect)
+        self.assertEqual(core.cost_for(it)[0], "~2 MIN")
+        self.assertIn("pod install", core.explain_for(it, self.home)[1])
+
+    def test_venv_in_python_project(self):
+        write(os.path.join(self.root, "spike/.venv/pyvenv.cfg"))
+        it = self.items()["venv:Documents/Projects/spike/.venv"]
+        self.assertEqual((it.tier, it.category), (core.OPTIN, "Python"))
+        self.assertIn("uv sync", core.explain_for(it, self.home)[1])
+
+    def test_project_gradle(self):
+        write(os.path.join(self.root, "svc/settings.gradle.kts"))
+        write(os.path.join(self.root, "svc/.gradle/x"))
+        it = self.items()["projgradle:Documents/Projects/svc/.gradle"]
+        self.assertEqual((it.tier, it.category), (core.SAFE, "Gradle"))
+        self.assertTrue(it.preselect)
+        self.assertEqual(core.cost_for(it), ("~2 MIN", "Gradle rebuilds it"))
+        self.assertIn("Gradle build", core.explain_for(it, self.home)[1])
+
+    def test_markers_required(self):
+        paths = [os.path.join(self.root, "a/.venv/x"), os.path.join(self.root, "b/ios/Pods/x"),
+                 os.path.join(self.root, "c/.gradle/x")]
+        for p in paths:
+            write(p)
+        self.assertEqual(self.items(), {})
+        for p in paths:
+            with self.assertRaises(core.UnsafeTarget):
+                core.validate_path(os.path.dirname(p), self.cfg)
+
+    def test_extras_not_in_root_itself(self):
+        write(os.path.join(self.root, ".venv/pyvenv.cfg"))
+        self.assertEqual(self.items(), {})
+
+    def test_symlinked_venv_not_listed(self):
+        real = os.path.join(self.home, "elsewhere/venv")
+        write(os.path.join(real, "pyvenv.cfg"))
+        mkdir(os.path.join(self.root, "p"))
+        os.symlink(real, os.path.join(self.root, "p/.venv"))
+        self.assertEqual(self.items(), {})
+
+    def test_caller_visit_still_called(self):
+        write(os.path.join(self.root, "p/.venv/pyvenv.cfg"))
+        seen = []
+        core.scan_projects(self.cfg, None, lambda root, dp, dn, fn: seen.append(dp))
+        self.assertIn(os.path.join(self.root, "p"), seen)
+
+    def test_rescan_extra(self):
+        cfgf = os.path.join(self.root, "p/.venv/pyvenv.cfg")
+        write(cfgf)
+        it = self.items()["venv:Documents/Projects/p/.venv"]
+        core.validate_item(it, self.cfg, core.NoSimctl(), core.Env.fake())
+        os.remove(cfgf)
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(it, self.cfg, core.NoSimctl(), core.Env.fake())
+
+
 class GradleExtrasTests(unittest.TestCase):
     def setUp(self):
         self.home = os.path.realpath(tempfile.mkdtemp(prefix="devclean-test-"))
