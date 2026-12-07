@@ -1,4 +1,5 @@
-"""Developer-tool space the rest of the app doesn't cover. So far: Android emulators.
+"""Developer-tool space the rest of the app doesn't cover. So far: Android emulators and
+leftover temp folders.
 
 Every row this module makes has a key prefix listed in TEXTS (cost and restore text) and
 RESCAN (the fresh scan the gate runs before deleting). `owns`, `cost`, `restore` and
@@ -15,16 +16,25 @@ first":
 
 Both are held back while that emulator runs, and when the app can't tell (fail closed).
 
+Leftover temp folders (`tmp:<entry name>`, "Check first"): the top-level entries of
+cfg.tmp_root (/private/tmp on the real home) that are the user's own, not a symlink, and
+where nothing inside changed for TMP_MIN_AGE. The walk (`tmp_check`) also refuses an entry
+holding a socket, a FIFO or another filesystem: something may still use it. When the walk
+can't finish (an error, more than TMP_MAX_ENTRIES) the entry isn't offered. The temp root is
+the only place outside home the gate accepts (`tmp_allowed`): its direct children only.
+
 Imports devclean_core at load; the core imports this module only on first use.
 """
 
 import os
+import stat
 from typing import Optional
 
 import devclean_core as core
 from devclean_core import CAUTION, PROTECTED, Item
 
 ANDROID = "Android"
+TEMP = "Temp"
 
 # What Wipe Data removes from an emulator's folder, by exact name (never a glob). Confirmed
 # 2026-12-07 against the sources:
@@ -52,10 +62,16 @@ UNEXPECTED_NOTE = "Something in its folder isn't what the emulator makes (a link
 COVERED_MESSAGE = "Included in {label}"
 COVER_FAILED_MESSAGE = "Not deleted: {label} didn't go through"
 
+TMP_MIN_AGE = 2 * 86400         # nothing inside changed for this long
+TMP_MAX_ENTRIES = 50_000        # a bigger entry isn't walked to the end, so it isn't offered
+TMP_COST = "Leftover files from tools and scripts. Something that is still using it may fail."
+TMP_RESTORE = "Can't be restored. The tool that made it creates it again if it needs it."
+
 # key prefix -> (cost tag, cost text, restore text)
 TEXTS = {
     "avdsnap:": ("~1 MIN", SNAPSHOT_COST, SNAPSHOT_RESTORE),
     "avdwipe:": ("RESET", WIPE_COST, WIPE_RESTORE),
+    "tmp:": ("CHECK", TMP_COST, TMP_RESTORE),
 }
 
 
@@ -250,12 +266,130 @@ def avd_allowed(real: str, cfg) -> bool:
     return os.path.isdir(real) if base == AVD_SNAPSHOTS else os.path.isfile(real)
 
 
+# ---------------------------------------------------------------- leftover temp folders
+
+def _tmp_root(cfg) -> Optional[str]:
+    """cfg.tmp_root when it is an absolute, real folder (no symlink on the way: its realpath
+    is itself) that is neither / nor holds home; else None. Scan and gate both use it."""
+    root = cfg.tmp_root
+    if not root or not os.path.isabs(root) or os.path.realpath(root) != root:
+        return None
+    if root == os.sep or core.within_ci(cfg.home, root) or not _real_dir(root):
+        return None
+    return root
+
+
+def tmp_check(path: str, root_dev: int, now: float) -> Optional[tuple]:
+    """(size, newest mtime) of `path` and everything under it, or None when it may still be
+    in use or the walk can't finish: a socket, a FIFO or any other special file, a different
+    st_dev than `root_dev` (a mounted disk image), more than TMP_MAX_ENTRIES entries under
+    it, an OSError, or an mtime later than `now - TMP_MIN_AGE`. lstat only, never follows a
+    symlink (a top-level symlink is refused). Size = the sum of st_blocks * 512, a hard-linked
+    file counted once."""
+    limit = now - TMP_MIN_AGE
+    total, newest, count = 0, 0.0, 0
+    linked = set()
+
+    def take(st) -> bool:
+        nonlocal total, newest
+        mode = st.st_mode
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            return False
+        if st.st_dev != root_dev or st.st_mtime > limit:
+            return False
+        newest = max(newest, st.st_mtime)
+        if st.st_nlink > 1 and not stat.S_ISDIR(mode):
+            if (st.st_dev, st.st_ino) in linked:
+                return True
+            linked.add((st.st_dev, st.st_ino))
+        total += st.st_blocks * 512
+        return True
+
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not take(st):
+            return None
+        stack = [path] if stat.S_ISDIR(st.st_mode) else []
+        while stack:
+            with os.scandir(stack.pop()) as entries:
+                for e in entries:
+                    count += 1
+                    if count > TMP_MAX_ENTRIES:
+                        return None
+                    st = e.stat(follow_symlinks=False)
+                    if not take(st):
+                        return None
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(e.path)
+    except OSError:
+        return None
+    return total, newest
+
+
+def scan_tmp(cfg, env, now: float, only: Optional[str] = None) -> list:
+    """One "Check first" row per top-level entry of the temp root that is the user's, not a
+    symlink, and passes tmp_check. Size and mtime come from that walk (no du afterwards).
+    `only`: just the entry with that name (the gate's rescan), still found by listing."""
+    root = _tmp_root(cfg)
+    if root is None:
+        return []
+    try:
+        root_dev = os.lstat(root).st_dev
+        names = sorted(os.listdir(root))
+        uid = env.user_uid()
+    except Exception:
+        return []
+    items = []
+    for name in names:
+        if only is not None and name != only:
+            continue
+        path = os.path.join(root, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != uid:
+            continue
+        found = tmp_check(path, root_dev, now)
+        if found is None:
+            continue
+        size, newest = found
+        days = int((now - newest) // 86400)
+        items.append(Item(key=f"tmp:{name}", category=TEMP, label=name, tier=CAUTION,
+                          path=path, size=size, mtime=newest,
+                          note=f"nothing inside changed for {days} days"))
+    return items
+
+
+def tmp_allowed(real: str, cfg) -> bool:
+    """The gate's one target outside home: a direct child of the temp root (by realpath, see
+    _tmp_root), not a symlink, owned by this user. Never the root itself, nothing deeper."""
+    root = _tmp_root(cfg)
+    if root is None or os.path.dirname(real) != root or real == root:
+        return False
+    if os.path.islink(real) or os.path.realpath(real) != real:
+        return False
+    try:
+        return os.lstat(real).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def validate_fresh(it: Item, fresh: Item) -> None:
+    """A temp row whose newest mtime or size changed since the scan isn't the one the user
+    saw. Raises UnsafeTarget(SITUATION_CHANGED)."""
+    if fresh.mtime != it.mtime or fresh.size != it.size:
+        raise core.UnsafeTarget(core.SITUATION_CHANGED)
+
+
 # ---------------------------------------------------------------- shared
 
 # key prefix -> fresh rows for the gate (rescan_item picks the row with the key).
 RESCAN = {
     "avdsnap:": lambda key, cfg, env, now: scan_avds(cfg, env, sizes=False),
     "avdwipe:": lambda key, cfg, env, now: scan_avds(cfg, env, sizes=False),
+    # The entry named in the key, found by listing the temp root (no path built from it).
+    "tmp:": lambda key, cfg, env, now: scan_tmp(cfg, env, now, only=key[len("tmp:"):]),
 }
 
 

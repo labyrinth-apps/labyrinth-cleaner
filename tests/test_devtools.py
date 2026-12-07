@@ -1,15 +1,18 @@
 """Developer-tool space the rest of the app doesn't cover (devclean_devtools): Android
-emulators so far. Fixture homes in temp dirs only: never the real ~/.android, never the
-real `ps`."""
+emulators and leftover temp folders so far. Fixture homes in temp dirs only: never the real
+~/.android, never the real `ps`, never the real /private/tmp."""
 
 import dataclasses
 import json
 import os
 import re
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -509,6 +512,337 @@ class PageSumTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         r = json.loads(out.stdout.strip().splitlines()[-1])
         self.assertEqual(r, {"both": 105, "snap_only": 35, "wipe_only": 100, "reversed": 100})
+
+
+# ---------------------------------------------------------------- leftover temp folders
+
+TMP_COST = "Leftover files from tools and scripts. Something that is still using it may fail."
+TMP_RESTORE = "Can't be restored. The tool that made it creates it again if it needs it."
+NOW = time.time()
+OLD = NOW - 3 * 86400
+
+
+def age(path, when=OLD):
+    """Set the mtime of `path` and everything under it to `when`, bottom-up and without
+    following links (making a file inside bumps its folder's mtime to now)."""
+    if os.path.isdir(path) and not os.path.islink(path):
+        for name in os.listdir(path):
+            age(os.path.join(path, name), when)
+    os.utime(path, (when, when), follow_symlinks=False)
+
+
+def blocks(path):
+    """Sum of st_blocks * 512 of `path` and everything under it (lstat)."""
+    st = os.lstat(path)
+    total = st.st_blocks * 512
+    if os.path.isdir(path) and not os.path.islink(path):
+        for name in os.listdir(path):
+            total += blocks(os.path.join(path, name))
+    return total
+
+
+class TmpTestCase(unittest.TestCase):
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="dc-tmp-"))
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        self.cfg = cfg_for(self.home)
+        self.root = self.cfg.tmp_root
+        os.makedirs(self.root)
+
+    def folder(self, name, files=("a", "b")):
+        """An aged folder `name` in the temp root with a few tiny files."""
+        d = os.path.join(self.root, name)
+        os.makedirs(d, exist_ok=True)
+        for f in files:
+            write(os.path.join(d, f), "x" * 100)
+        age(d)
+        return d
+
+    def rows(self, env=None, cfg=None):
+        return {i.key: i for i in devtools.scan_tmp(cfg or self.cfg, env or core.Env.fake(), NOW)}
+
+    def scanned(self):
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        return {i.key: i for i in res.items}
+
+
+class TmpRowTests(TmpTestCase):
+    def test_old_folder_listed(self):
+        d = self.folder("build-1")
+        it = self.scanned()["tmp:build-1"]
+        self.assertEqual(it.tier, core.CAUTION)
+        self.assertFalse(it.preselect)
+        self.assertEqual(it.kind, "path")
+        self.assertEqual(it.path, d)
+        self.assertEqual(it.category, "Temp")
+        self.assertEqual(it.size, blocks(d))
+        self.assertEqual(it.mtime, OLD)
+        self.assertEqual((it.cost_tag, it.cost), ("CHECK", TMP_COST))
+        self.assertEqual(it.restore, TMP_RESTORE)
+        self.assertTrue(it.offerable)
+
+    def test_old_plain_file_listed(self):
+        f = os.path.join(self.root, "dump.log")
+        write(f, "x" * 5000)
+        age(f)
+        it = self.rows()["tmp:dump.log"]
+        self.assertEqual((it.path, it.size, it.mtime), (f, blocks(f), OLD))
+
+    def test_scan_measures_no_temp_row_with_du(self):
+        self.folder("build-1")
+        real_du = core.du_bytes
+
+        def du(path):
+            self.assertFalse(core.is_within(path, self.root), path)
+            return real_du(path)
+        with mock.patch.object(core, "du_bytes", side_effect=du):
+            self.assertIn("tmp:build-1", self.scanned())
+
+    def test_recent_file_inside_blocks(self):
+        self.folder("control")
+        d = self.folder("busy", files=("a", "sub/b"))
+        recent = NOW - 3600
+        os.utime(os.path.join(d, "sub", "b"), (recent, recent))
+        self.assertEqual(set(self.rows()), {"tmp:control"})
+
+    def test_recent_folder_itself_blocks(self):
+        self.folder("control")
+        d = self.folder("busy")
+        os.utime(d, (NOW - 3600, NOW - 3600))
+        self.assertEqual(set(self.rows()), {"tmp:control"})
+
+    def test_socket_blocks(self):
+        self.folder("control")
+        d = self.folder("live")
+        cwd = os.getcwd()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
+        try:
+            os.chdir(d)               # a short relative path: socket paths are ~104 bytes max
+            s.bind("s")
+        finally:
+            os.chdir(cwd)
+        self.assertTrue(stat.S_ISSOCK(os.lstat(os.path.join(d, "s")).st_mode))
+        age(d)
+        self.assertEqual(set(self.rows()), {"tmp:control"})
+
+    def test_fifo_blocks(self):
+        self.folder("control")
+        d = self.folder("pipe", files=("a", "sub/b"))
+        os.mkfifo(os.path.join(d, "sub", "fifo"))
+        age(d)
+        self.assertEqual(set(self.rows()), {"tmp:control"})
+
+    def test_top_level_fifo_not_listed(self):
+        self.folder("control")
+        f = os.path.join(self.root, "fifo")
+        os.mkfifo(f)
+        age(f)
+        self.assertEqual(set(self.rows()), {"tmp:control"})
+
+    def test_other_device_blocks(self):
+        d = self.folder("disk")
+        dev = os.lstat(self.root).st_dev
+        self.assertEqual(devtools.tmp_check(d, dev, NOW), (blocks(d), OLD))
+        self.assertIsNone(devtools.tmp_check(d, dev + 1, NOW))
+
+    def test_unreadable_folder_blocks(self):
+        self.folder("control")
+        d = self.folder("locked", files=("a", "sub/b"))
+        sub = os.path.join(d, "sub")
+        os.chmod(sub, 0)
+        self.addCleanup(os.chmod, sub, 0o755)
+        self.assertEqual(set(self.rows()), {"tmp:control"})
+
+    def test_hard_links_counted_once(self):
+        d = self.folder("links", files=())
+        write(os.path.join(d, "a"), "x" * 9000)
+        os.link(os.path.join(d, "a"), os.path.join(d, "b"))
+        age(d)
+        one = os.lstat(os.path.join(d, "a")).st_blocks * 512
+        self.assertEqual(self.rows()["tmp:links"].size, os.lstat(d).st_blocks * 512 + one)
+
+    def test_link_inside_not_followed(self):
+        target = os.path.join(self.home, "elsewhere")
+        write(os.path.join(target, "big"), "x" * 20000)    # recent, but never walked
+        d = self.folder("linked")
+        os.symlink(target, os.path.join(d, "to-elsewhere"))
+        age(d)
+        it = self.rows()["tmp:linked"]
+        self.assertEqual(it.size, blocks(d))
+
+    def test_other_owner_not_listed(self):
+        self.folder("build-1")
+        self.assertEqual(self.rows(core.Env.fake(user_uid=lambda: os.getuid() + 1)), {})
+
+    def test_tmp_symlink_not_listed(self):
+        self.folder("control")
+        real = self.folder("real")
+        link = os.path.join(self.root, "link")
+        os.symlink(real, link)
+        os.utime(link, (OLD, OLD), follow_symlinks=False)
+        self.assertEqual(set(self.rows()), {"tmp:control", "tmp:real"})
+        self.assertFalse(devtools.tmp_allowed(link, self.cfg))
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(link, self.cfg)
+        self.assertIsNone(devtools.tmp_check(link, os.lstat(self.root).st_dev, NOW))
+
+    def test_too_many_entries_not_listed(self):
+        self.folder("control", files=("a", "b"))
+        self.folder("many", files=("1", "2", "3", "4", "5"))
+        with mock.patch.object(devtools, "TMP_MAX_ENTRIES", 3):
+            self.assertEqual(set(self.rows()), {"tmp:control"})
+        self.assertEqual(devtools.TMP_MAX_ENTRIES, 50_000)
+        self.assertEqual(devtools.TMP_MIN_AGE, 2 * 86400)
+
+    def test_missing_or_symlinked_root_lists_nothing(self):
+        self.folder("build-1")
+        cfg = dataclasses.replace(self.cfg, tmp_root=os.path.join(self.home, "nope"))
+        self.assertEqual(self.rows(cfg=cfg), {})
+        link = os.path.join(self.home, "tmp-link")
+        os.symlink(self.root, link)
+        cfg = dataclasses.replace(self.cfg, tmp_root=link)
+        self.assertEqual(self.rows(cfg=cfg), {})
+        self.assertFalse(devtools.tmp_allowed(os.path.join(self.root, "build-1"), cfg))
+
+    def test_rescan_walks_only_the_named_entry(self):
+        self.folder("a")
+        self.folder("b")
+        with mock.patch.object(devtools, "tmp_check", wraps=devtools.tmp_check) as check:
+            fresh = devtools.rescan("tmp:b", self.cfg, core.Env.fake(), NOW)
+        self.assertEqual([i.key for i in fresh], ["tmp:b"])
+        self.assertEqual(check.call_count, 1)
+
+    def test_tmp_changed_after_scan_refused(self):
+        d = self.folder("build-1")
+        it = self.scanned()["tmp:build-1"]
+        core.validate_item(it, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        # A new file, itself old enough: the folder is still offered, but not as scanned.
+        write(os.path.join(d, "new"), "n" * 5000)
+        os.utime(os.path.join(d, "new"), (OLD + 1, OLD + 1))
+        os.utime(d, (OLD, OLD))
+        fresh = devtools.rescan(it.key, self.cfg, core.Env.fake(), NOW)[0]
+        self.assertTrue(fresh.offerable)
+        with self.assertRaises(core.UnsafeTarget) as e:
+            core.validate_item(it, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        self.assertEqual(str(e.exception), core.SITUATION_CHANGED)
+        # Touched now: no longer offered, yet still there.
+        os.utime(d, None)
+        with self.assertRaises(core.UnsafeTarget) as e:
+            core.validate_item(it, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        self.assertEqual(str(e.exception), core.SITUATION_CHANGED)
+
+    def test_validate_fresh(self):
+        it = core.Item(key="tmp:x", category="Temp", label="x", tier=core.CAUTION, size=10, mtime=5.0)
+        devtools.validate_fresh(it, dataclasses.replace(it))
+        for change in ({"size": 11}, {"mtime": 6.0}):
+            with self.assertRaises(core.UnsafeTarget) as e:
+                devtools.validate_fresh(it, dataclasses.replace(it, **change))
+            self.assertEqual(str(e.exception), core.SITUATION_CHANGED)
+
+    def test_owner_changed_refused_at_delete_time(self):
+        self.folder("build-1")
+        it = self.scanned()["tmp:build-1"]
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(it, self.cfg, core.NoSimctl(),
+                               core.Env.fake(user_uid=lambda: os.getuid() + 1), now=NOW)
+        with mock.patch.object(devtools.os, "getuid", return_value=os.getuid() + 1):
+            self.assertFalse(devtools.tmp_allowed(it.path, self.cfg))
+
+    def test_execute_deletes_a_fixture_temp_folder(self):
+        d = self.folder("build-1")
+        it = self.scanned()["tmp:build-1"]
+        self.assertEqual(core.execute_item(it, self.cfg, core.NoSimctl(), env=core.Env.fake(),
+                                           now=NOW)[0], True)
+        self.assertFalse(os.path.lexists(d))
+
+
+class TmpGateTests(TmpTestCase):
+    def outside(self):
+        """A config whose temp root is outside its home (both inside the fixture folder)."""
+        home = os.path.join(self.home, "h")
+        os.makedirs(home)
+        return core.Config(home=home, project_roots=(), tmp_root=self.root)
+
+    def test_gate_outside_home_only_tmp_children(self):
+        cfg = self.outside()
+        d = self.folder("x", files=("y",))
+        self.assertEqual(core.validate_path(d, cfg), d)
+        other = os.path.join(self.home, "other")
+        write(os.path.join(other, "f"))
+        for bad in (self.root, os.path.join(d, "y"), other, os.path.join(other, "f"),
+                    os.path.dirname(self.root)):
+            with self.assertRaises(core.UnsafeTarget, msg=bad):
+                core.validate_path(bad, cfg)
+        # Not ours: refused even as a direct child.
+        with mock.patch.object(devtools.os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(core.UnsafeTarget):
+                core.validate_path(d, cfg)
+
+    def test_gate_with_default_fixture_root(self):
+        d = self.folder("x", files=("y",))
+        self.assertEqual(core.validate_path(d, self.cfg), d)
+        for bad in (self.root, os.path.join(d, "y")):
+            with self.assertRaises(core.UnsafeTarget, msg=bad):
+                core.validate_path(bad, self.cfg)
+
+    def test_root_holding_home_allows_nothing(self):
+        home = os.path.join(self.home, "h")
+        os.makedirs(home)
+        cfg = core.Config(home=home, project_roots=(), tmp_root=self.home)
+        for p in (home, self.root.split(os.sep + "tmp")[0]):
+            self.assertFalse(devtools.tmp_allowed(p, cfg), p)
+            with self.assertRaises(core.UnsafeTarget):
+                core.validate_path(p, cfg)
+        self.assertEqual(devtools.scan_tmp(cfg, core.Env.fake(), NOW), [])
+        root = core.Config(home=home, project_roots=(), tmp_root="/")
+        self.assertFalse(devtools.tmp_allowed(self.home, root))
+
+    def test_outside_home_scan_validate_and_delete(self):
+        # The real shape: the temp root outside home, through scan, gate and executor.
+        cfg = self.outside()
+        d = self.folder("build-1")
+        res = core.scan(cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        it = {i.key: i for i in res.items}["tmp:build-1"]
+        self.assertTrue(it.offerable, it.note)
+        self.assertEqual((it.path, it.cost), (d, TMP_COST))
+        core.validate_item(it, cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        self.assertEqual(core.execute_item(it, cfg, core.NoSimctl(), env=core.Env.fake(),
+                                           now=NOW)[0], True)
+        self.assertFalse(os.path.lexists(d))
+
+    def test_fixture_runner_never_deletes_temp_outside_home(self):
+        cfg = self.outside()
+        d = self.folder("build-1")
+        it = next(i for i in devtools.scan_tmp(cfg, core.Env.fake(), NOW))
+        ok, msg = core.execute_item(it, cfg, core.NoSimctl(), runner=core.fixture_runner,
+                                    env=core.Env.fake(), now=NOW)
+        self.assertFalse(ok)
+        self.assertTrue(msg.startswith("REFUSED: "), msg)
+        self.assertTrue(os.path.isdir(d))
+
+    def test_real_home_default(self):
+        real = core.Config(home=os.path.expanduser("~"), project_roots=())
+        self.assertEqual(real.tmp_root, "/private/tmp")
+        self.assertEqual(self.cfg.tmp_root, os.path.join(self.home, ".fixture-root", "tmp"))
+
+
+class PrefixTests(unittest.TestCase):
+    def test_texts_rescan_and_core_agree(self):
+        self.assertEqual(set(devtools.TEXTS), set(devtools.RESCAN))
+        home = os.path.realpath(tempfile.mkdtemp(prefix="dc-pfx-"))
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        cfg = cfg_for(home)
+        for prefix in devtools.TEXTS:
+            key = prefix + "x"
+            it = core.Item(key=key, category="x", label="x", tier=core.CAUTION)
+            self.assertTrue(devtools.owns(it), key)
+            with mock.patch.object(devtools, "rescan", return_value=[]) as rescan:
+                core.rescan_item(it, cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+            rescan.assert_called_once()
+            self.assertEqual(rescan.call_args[0][0], key)
 
 
 if __name__ == "__main__":

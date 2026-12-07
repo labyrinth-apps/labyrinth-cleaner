@@ -112,15 +112,24 @@ class Config:
     project_roots: Optional[tuple] = None
     android_sdk: Optional[str] = None
     app_roots: Optional[tuple] = None
+    # Leftover temp folders: its direct children are the only targets outside home.
+    tmp_root: Optional[str] = None
 
     def __post_init__(self):
         self.home = os.path.realpath(os.path.expanduser(self.home))
+        real_home = None
         if self.app_roots is None:
             # Only the real home sees the real /Applications; fixture homes stay inside.
-            if is_real_home(self.home):
+            real_home = is_real_home(self.home)
+            if real_home:
                 self.app_roots = ("/Applications", self.p("Applications"))
             else:
                 self.app_roots = (self.p(".fixture-root/Applications"), self.p("Applications"))
+        if self.tmp_root is None:
+            # Likewise /private/tmp: a fixture home gets its own temp root inside.
+            if real_home is None:
+                real_home = is_real_home(self.home)
+            self.tmp_root = "/private/tmp" if real_home else self.p(".fixture-root/tmp")
         if self.project_roots is None:
             candidates = [self.p(d) for d in DEFAULT_PROJECT_DIRS]
             candidates += saved_project_folders(load_settings(self.home))
@@ -1750,6 +1759,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += scan_simulators(cfg, sim)
     items += scan_archives(cfg)
     now = time.time() if now is None else now
+    items += _devtools().scan_tmp(cfg, env, now)
     items += scan_downloads(cfg, env, now)
     g = _general()
     items += g.scan_app_caches(cfg, env, warnings)
@@ -1850,6 +1860,9 @@ def validate_path(path: str, cfg: Config) -> str:
     if real != norm:
         raise UnsafeTarget(f"path resolves elsewhere ({real}): {norm}")
     home = cfg.home
+    # The one target outside home: a direct child of the temp root, the user's own.
+    if _devtools().tmp_allowed(real, cfg):
+        return real
     if real.casefold() in ("/", home.casefold()) or not is_within(real, home):
         raise UnsafeTarget(f"outside home or is home itself: {real}")
     # The one way into the protected ~/.android/avd: an emulator's wipe-data names only.
@@ -2000,6 +2013,7 @@ RESCANNERS = {
     "android:": lambda key, cfg, sim, env, now: scan_android(cfg),
     "avdsnap:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
     "avdwipe:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "tmp:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
     "download:": _rescan_download,
     "archive:": lambda key, cfg, sim, env, now: scan_archives(cfg),
     "appcache:": lambda key, cfg, sim, env, now: _general().scan_app_caches(cfg, env),
@@ -2190,8 +2204,9 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # So is a browser row whose running apps can't be listed now, a model that is
         # still there but no longer qualifies (shrunk, moved out of reach), and a ~/.cache
         # row no longer offered (an old Hugging Face selection whose only folder was hub).
+        # And a temp folder that changed, or isn't the user's, since the scan.
         if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:",
-                               "dotcache:", "avdsnap:", "avdwipe:"))
+                               "dotcache:", "avdsnap:", "avdwipe:", "tmp:"))
                 and it.path
                 and os.path.lexists(it.path)):
             raise UnsafeTarget(SITUATION_CHANGED)
@@ -2206,6 +2221,9 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # A Hugging Face entry that changed since the scan (a blob added, removed or
         # rewritten) is not the one the user saw.
         _models().validate_entry(it, fresh)
+    if it.key.startswith("tmp:"):
+        # Its newest mtime and size, as the scan saw them.
+        _devtools().validate_fresh(it, fresh)
     if it.kind in ("path", "paths"):
         _validate_paths_of(it, cfg)
         return
@@ -2274,12 +2292,14 @@ FINDER_APPS_DENIED = ("macOS didn't let Labyrinth Cleaner ask Finder to move app
 FINDER_TIMED_OUT = "Finder took too long. Scan again to see what moved."
 FIXTURE_APP_REFUSAL = "REFUSED: fixture mode never moves apps outside the fixture home"
 FIXTURE_REAL_HOME_REFUSAL = "REFUSED: fixture mode never moves anything from your real home to the Trash"
+FIXTURE_TMP_REFUSAL = "REFUSED: fixture mode never deletes temp folders outside the fixture home"
 
 
 def _fixture_refusal(it: Item, cfg: Config, runner: Callable) -> Optional[str]:
     """Development never moves a real app or file to the Trash. Fixture runs only move apps
     inside cfg.home, and nothing at all when cfg.home is the real home (`--simctl-fixture`
-    without `--home`)."""
+    without `--home`). Nor does it delete a temp folder outside cfg.home (the real
+    /private/tmp)."""
     if runner is not fixture_runner:
         return None
     if it.kind in ("trash", "finder-trash") and is_real_home(cfg.home):
@@ -2287,6 +2307,9 @@ def _fixture_refusal(it: Item, cfg: Config, runner: Callable) -> Optional[str]:
     if it.key.startswith("app:") and not (it.path and is_within(os.path.normpath(it.path), cfg.home)
                                           and it.path != cfg.home):
         return FIXTURE_APP_REFUSAL
+    if it.key.startswith("tmp:") and not (it.path and is_within(os.path.normpath(it.path), cfg.home)
+                                          and it.path != cfg.home):
+        return FIXTURE_TMP_REFUSAL
     return None
 
 
