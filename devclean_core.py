@@ -559,6 +559,12 @@ def _models():
     return devclean_models
 
 
+def _devtools():
+    """devclean_devtools, imported on first use (it imports this module)."""
+    import devclean_devtools
+    return devclean_devtools
+
+
 def _real_running_apps() -> list:
     return _general().running_apps()
 
@@ -569,6 +575,17 @@ def _real_app_metadata(paths: list) -> dict:
 
 def _real_running_app_paths() -> set:
     return _general().running_bundle_paths()
+
+
+def _real_running_avds() -> set:
+    """Names of the running Android emulators. Raises when the processes can't be listed:
+    the caller then holds every emulator back (fail closed)."""
+    # -ww: never cut a long command line short (the -avd argument may come late).
+    r = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True,
+                       timeout=3)
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        raise OSError(f"ps failed: {(r.stderr or '').strip() or r.returncode}")
+    return _devtools().parse_running_avds(r.stdout)
 
 
 def _real_apple_silicon() -> bool:
@@ -617,6 +634,8 @@ class Env:
     running_app_paths: Callable[[], set] = lambda: set()
     # `xcode-select -p`, or None when unknown.
     active_developer_dir: Callable[[], Optional[str]] = lambda: None
+    # Names of the running Android emulators; raises when they can't be listed.
+    running_avds: Callable[[], set] = lambda: set()
 
     @classmethod
     def real(cls, home: Optional[str] = None) -> "Env":
@@ -626,6 +645,7 @@ class Env:
                    app_metadata=_real_app_metadata, apple_silicon=_real_apple_silicon,
                    running_app_paths=_real_running_app_paths, user_uid=os.getuid,
                    active_developer_dir=_real_active_developer_dir,
+                   running_avds=_real_running_avds,
                    docker=subprocess.run if shutil.which("docker") else None,
                    find_tool=lambda n: _tools().find_tool(n, home), tool_runner=subprocess.run)
 
@@ -1443,6 +1463,9 @@ def cost_for(it: Item) -> tuple:
         return "", it.note
     if it.key in FIXED_COSTS:
         return FIXED_COSTS[it.key]
+    # Chosen by key before any category branch: devtools' "Android" rows aren't system images.
+    if _devtools().owns(it):
+        return _devtools().cost(it)
     if it.key.startswith("dotcache:") and it.meta.get("dot_cost"):
         tag, text = it.meta["dot_cost"]
         return (tag or f"{human(it.size)} DL"), text
@@ -1530,7 +1553,9 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         deletes = ", ".join(tilde(p, home) for p in (it.argv or [])[3:])
     else:
         deletes = tilde(it.path, home) if it.kind in ("path", "trash", "finder-trash") else (it.command or "")
-    if it.kind in ("trash", "finder-trash"):
+    if _devtools().owns(it):
+        restore = _devtools().restore(it)
+    elif it.kind in ("trash", "finder-trash"):
         restore = (DOWNLOAD_RESTORE if it.key.startswith(("download:", "app:", "modelfile:"))
                    else TRASH_RESTORE)
     elif it.kind == "runtime":
@@ -1718,6 +1743,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += scan_gradle_extras(cfg)
     items += scan_device_support(cfg)
     items += scan_android(cfg)
+    items += _devtools().scan_avds(cfg, env, sizes=measure)
     rt_items, warnings = scan_runtimes(cfg, sim)
     warnings = project_warnings + warnings
     items += rt_items
@@ -1826,6 +1852,9 @@ def validate_path(path: str, cfg: Config) -> str:
     home = cfg.home
     if real.casefold() in ("/", home.casefold()) or not is_within(real, home):
         raise UnsafeTarget(f"outside home or is home itself: {real}")
+    # The one way into the protected ~/.android/avd: an emulator's wipe-data names only.
+    if _devtools().avd_allowed(real, cfg):
+        return real
     # Case-insensitive: on the data volume ~/downloads is ~/Downloads.
     for d in deny_paths(cfg):
         if within_ci(real, d):
@@ -1969,6 +1998,8 @@ RESCANNERS = {
     "gradle-modules": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
     "devsupport:": lambda key, cfg, sim, env, now: scan_device_support(cfg),
     "android:": lambda key, cfg, sim, env, now: scan_android(cfg),
+    "avdsnap:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "avdwipe:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
     "download:": _rescan_download,
     "archive:": lambda key, cfg, sim, env, now: scan_archives(cfg),
     "appcache:": lambda key, cfg, sim, env, now: _general().scan_app_caches(cfg, env),
@@ -2160,7 +2191,7 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # still there but no longer qualifies (shrunk, moved out of reach), and a ~/.cache
         # row no longer offered (an old Hugging Face selection whose only folder was hub).
         if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:",
-                               "dotcache:"))
+                               "dotcache:", "avdsnap:", "avdwipe:"))
                 and it.path
                 and os.path.lexists(it.path)):
             raise UnsafeTarget(SITUATION_CHANGED)
@@ -2264,8 +2295,18 @@ def execute_items(items: list, cfg: Config, sim: Optional[SimctlProvider] = None
                   now: Optional[float] = None):
     """Yields (item, ok, message) in order, like execute_item, except that every
     `finder-trash` item goes to Finder in ONE request (one password prompt), sent when the
-    first of them comes up."""
+    first of them comes up, and that a row covered by another one in `items` (an emulator's
+    snapshots by its wipe data) runs no command: the covering row runs when the first of the
+    two comes up, and the covered row reports its outcome."""
     finder = None
+    covered = covered_keys(items)
+    by_key = {i.key: i for i in items}
+    done = {}
+
+    def run(it):
+        if it.key not in done:
+            done[it.key] = execute_item(it, cfg, sim, runner=runner, env=env, now=now)
+        return done[it.key]
     for it in items:
         if it.kind == "finder-trash":
             if finder is None:
@@ -2273,9 +2314,22 @@ def execute_items(items: list, cfg: Config, sim: Optional[SimctlProvider] = None
                 finder = dict(zip((i.key for i in batch), execute_finder_batch(
                     batch, cfg, runner=runner, env=env, now=now, sim=sim)))
             ok, msg = finder[it.key]
+        elif it.key in covered:
+            cover = by_key[it.meta["covered_by"]]
+            ok, msg = covered_outcome(cover, run(cover)[0])
         else:
-            ok, msg = execute_item(it, cfg, sim, runner=runner, env=env, now=now)
+            ok, msg = run(it)
         yield it, ok, msg
+
+
+def covered_keys(items: list) -> set:
+    """Keys of the items another item in `items` already deletes (see execute_items)."""
+    return _devtools().covered_keys(items)
+
+
+def covered_outcome(cover: Item, ok: bool) -> tuple:
+    """(ok, message) for a covered item whose covering item `cover` ran with result `ok`."""
+    return _devtools().covered_outcome(cover, ok)
 
 
 def trash_helper() -> Optional[str]:

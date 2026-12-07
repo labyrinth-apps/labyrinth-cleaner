@@ -113,6 +113,8 @@ def _row(rid, group, members, label, path):
         "mtime": max(mtimes) if mtimes else None,
         "version": lead.meta.get("version") if lead.category in ("Applications", "Homebrew", "Browser") else None,
         "upper_bound": bool(lead.meta.get("upper_bound")),
+        # Another row that deletes this one too (an emulator's wipe data covers its snapshots).
+        "covered_by": lead.meta.get("covered_by"),
         "cost_tag": lead.cost_tag,
         "cost": lead.cost,
         "stale": core.stale_label(stale_days) if group == "time" else None,
@@ -122,7 +124,8 @@ def _row(rid, group, members, label, path):
         "kind": lead.kind,
         "preselect": False,          # the page never ticks anything for the user
         "members": [{"key": m.key, "label": m.label, "size": m.size, "deletes": m.deletes,
-                     "upper_bound": bool(m.meta.get("upper_bound"))}
+                     "upper_bound": bool(m.meta.get("upper_bound")),
+                     "covered_by": m.meta.get("covered_by")}
                     for m in members],
     }
 

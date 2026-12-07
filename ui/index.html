@@ -632,7 +632,12 @@ function selectedRows() { return S.data ? S.data.rows.filter(r => S.sel.has(r.id
 // An upper bound (pnpm's whole store) says "up to" and adds nothing to a total.
 // A size as shown: an upper bound reads "up to ...".
 function sizeText(x) { return (x.upper_bound ? "up to " : "") + human(x.size); }
-function sum(rows) { return rows.reduce((a, r) => a + (r.upper_bound ? 0 : (r.size || 0)), 0); }
+// A row another summed row already deletes (an emulator's snapshots inside its wipe data)
+// adds nothing either.
+function sum(rows) {
+  const ids = new Set(rows.map(r => r.id));
+  return rows.reduce((a, r) => a + (r.upper_bound || (r.covered_by && ids.has(r.covered_by)) ? 0 : (r.size || 0)), 0);
+}
 // Moving to the Trash frees nothing until the Trash is emptied.
 // Both kinds go to the Trash: "trash" through the helper, "finder-trash" through Finder.
 function isTrashMove(r) { return r.kind === "trash" || r.kind === "finder-trash"; }
