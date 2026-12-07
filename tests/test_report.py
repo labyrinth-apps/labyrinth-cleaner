@@ -483,5 +483,66 @@ class NewSegmentTests(unittest.TestCase):
         self.assertEqual(p["rows"][0]["version"], "1.2")
 
 
+class AuditGapSegmentTests(unittest.TestCase):
+    def it(self, key, category, size=100, tier=core.CAUTION, meta=None):
+        return core.Item(key=key, category=category, label=key, tier=tier, kind="path",
+                         size=size, path="/h/" + key.replace(":", "/"), meta=meta or {})
+
+    def result(self, items, total=1000, free=500):
+        return core.ScanResult(items=items, warnings=[], total_bytes=total, free_bytes=free,
+                               xcode_running=False)
+
+    def pair(self, snap=30, wipe=100):
+        s = self.it("avdsnap:P", "Android", snap, meta={"covered_by": "avdwipe:P"})
+        w = self.it("avdwipe:P", "Android", wipe)
+        return s, w
+
+    def test_new_categories_segments(self):
+        want = {"tmp:x": ("Temp", "other"), "pods:a/Pods": ("CocoaPods", "caches"),
+                "venv:a/.venv": ("Python", "caches"), "ndk:26.1": ("Android", "android"),
+                "avdsnap:P": ("Android", "android"), "avdwipe:P": ("Android", "android"),
+                "argos-models": ("AI models", "models"), "argos-cache": ("Cache", "caches"),
+                "projgradle:a/.gradle": ("Gradle", "caches"), "pubcache": ("Flutter", "caches")}
+        for key, (cat, seg) in want.items():
+            self.assertEqual(rep.segment_of(self.it(key, cat)), seg, key)
+
+    def test_reclaim_counts_wipe_once(self):
+        s, w = self.pair()
+        res = self.result([s, w])
+        seg = {x["id"]: x for x in rep.disk_map(res, ZERO)}
+        self.assertEqual(seg["android"]["reclaimable"], 100)
+        self.assertEqual(res.reclaimable(), 100)
+        # Alone, the snapshot row counts: the wipe row is not offered.
+        w.tier = core.PROTECTED
+        self.assertEqual(rep.disk_map(self.result([s, w]), ZERO)[1]["reclaimable"], 30)
+        self.assertEqual(self.result([s, w]).reclaimable(), 30)
+
+    def test_headline_counts_wipe_once(self):
+        s, w = self.pair()
+        res = self.result([s, w])
+        cfg = cfg_for(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, cfg.home, ignore_errors=True)
+        with mock.patch.object(core, "trash_helper", return_value=None):
+            p = rep.scan_payload(res, cfg, "s", 0.1, dict(ZERO))
+        self.assertEqual(p["headline"]["reclaimable"], 100)
+
+    def test_temp_counts_in_other_only(self):
+        t = self.it("tmp:old", "Temp", 70)
+        c = self.it("fixed:x", "Cache", 40, tier=core.SAFE)
+        res = self.result([t, c])
+        seg = {x["id"]: x for x in rep.disk_map(res, ZERO)}
+        self.assertEqual(seg["other"]["reclaimable"], 70)
+        self.assertEqual(seg["caches"]["reclaimable"], 40)
+        self.assertEqual(seg["caches"]["bytes"], 40)
+        # Temp bytes are not taken out of a measured segment, nor added to one.
+        self.assertEqual(seg["other"]["bytes"], 500 - 40)
+        self.assertEqual(sum(x["reclaimable"] for x in seg.values()), 110)
+        # The Downloads info row stays out of the reclaim.
+        d = self.it("downloads", "Downloads", 900, tier=core.REVIEW)
+        d.kind = "info"
+        seg = {x["id"]: x for x in rep.disk_map(self.result([t, d]), ZERO)}
+        self.assertEqual(seg["other"]["reclaimable"], 70)
+
+
 if __name__ == "__main__":
     unittest.main()

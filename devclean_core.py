@@ -1714,6 +1714,13 @@ def counted_size(it) -> int:
     return 0 if it.meta.get("upper_bound") else (it.size or 0)
 
 
+def counted_total(items) -> int:
+    """Sum of `counted_size` over `items`, a row another of them covers (an emulator's
+    snapshots inside its wipe data) counted once, with its cover."""
+    covered = covered_keys(list(items))
+    return sum(counted_size(i) for i in items if i.key not in covered)
+
+
 @dataclass
 class ScanResult:
     items: list
@@ -1729,7 +1736,7 @@ class ScanResult:
         return [i for i in self.items if i.offerable]
 
     def reclaimable(self) -> int:
-        return sum(counted_size(i) for i in self.offerable)
+        return counted_total(self.offerable)
 
 
 TIER_ORDER = {SAFE: 0, OPTIN: 1, CAUTION: 2, REVIEW: 3, PROTECTED: 4}

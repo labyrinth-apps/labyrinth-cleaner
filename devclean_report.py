@@ -53,8 +53,12 @@ def segment_of(it: core.Item) -> str:
         return "homebrew"
     if it.category == "Simulator" or it.kind == "simdevice":
         return "sim"
-    if it.category == "Android":
+    if it.category == "Android":          # emulators and NDK
         return "android"
+    if it.category == "Temp":             # /private/tmp is outside home: the unmeasured rest
+        return "other"
+    if it.category in ("CocoaPods", "Python"):
+        return "caches"
     if it.key == "derived-data" or it.key.startswith("archive:") or it.category == "DeviceSupport":
         return "xcode"
     if it.category == "Web":
@@ -192,9 +196,12 @@ def measure_extras(cfg: core.Config, measure=core.du_bytes) -> dict:
 def disk_map(res: core.ScanResult, extras: dict) -> list:
     size = dict.fromkeys(MEASURED, 0)
     reclaim = {sid: 0 for sid, _ in SEGMENTS}
+    covered = core.covered_keys(res.offerable)
     for it in res.items:
         seg = segment_of(it)
-        if it.offerable:
+        # "Other" holds personal files that are never offered as a total (Downloads, iOS
+        # backups); only the temp root, outside home, adds its reclaim there.
+        if it.offerable and it.key not in covered and (seg != "other" or it.category == "Temp"):
             reclaim[seg] += core.counted_size(it)
         # Simulator data folders are measured whole in extras["sim_devices"].
         # Docker has no separate total: its segment is the sum of its items.
@@ -208,7 +215,7 @@ def disk_map(res: core.ScanResult, extras: dict) -> list:
     used = res.total_bytes - res.free_bytes
     size["other"] = max(0, used - sum(size[s] for s in MEASURED))
     size["free"] = res.free_bytes
-    reclaim["other"] = reclaim["free"] = 0
+    reclaim["free"] = 0
     return [{"id": sid, "label": label, "bytes": size[sid], "reclaimable": reclaim[sid]}
             for sid, label in SEGMENTS]
 
@@ -239,10 +246,11 @@ def scan_payload(res: core.ScanResult, cfg: core.Config, scan_id: str, duration_
         # Trash moves (review tier) free nothing until the Trash is emptied, so the
         # headline leaves them out; "with no cost" counts only NO COST safe items.
         "headline": {
-            "reclaimable": sum(core.counted_size(i) for i in res.offerable
-                              if i.tier != core.REVIEW and not i.key.startswith("brew:pkg:")),
-            "no_cost": sum(core.counted_size(i) for i in res.offerable
-                           if i.tier == core.SAFE and i.cost_tag == "NO COST"),
+            "reclaimable": core.counted_total(
+                [i for i in res.offerable
+                 if i.tier != core.REVIEW and not i.key.startswith("brew:pkg:")]),
+            "no_cost": core.counted_total(
+                [i for i in res.offerable if i.tier == core.SAFE and i.cost_tag == "NO COST"]),
         },
         "segments": disk_map(res, extras),
         "rows": build_rows(res.items, cfg.home),

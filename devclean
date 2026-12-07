@@ -68,7 +68,7 @@ def print_table(res, numbered, selected):
 def summarize(res, selected_items):
     free = res.free_bytes
     reclaim = res.reclaimable()
-    sel = sum(core.counted_size(i) for i in selected_items)
+    sel = core.counted_total(selected_items)
     print()
     print(f"Disk free now:        {human(free)} of {human(res.total_bytes)}")
     print(f"Reclaimable (all offered items): {human(reclaim)}")
@@ -230,7 +230,7 @@ def main(argv=None):
             print_unselected(numbered_items, selected)
         return 0
 
-    total = sum(core.counted_size(i) for i in chosen)
+    total = core.counted_total(chosen)
     print(c(f"\n{'Would run' if args.dry_run else 'Will delete'} ({human(total)}):", "1"))
     for it in chosen:
         tag = " (moves to Trash)" if it.kind in core.TRASH_KINDS else ""

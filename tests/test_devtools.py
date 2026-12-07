@@ -495,7 +495,13 @@ SUM_TAIL = r"""
   const other = row("x", { size: 5 });
   S.data = { scan_id: "s1", trash_helper: true, disk: { free: 10, total: 1000 }, small_bytes: 0, segments: [],
     rows: [snap, wipe, other] };
-  console.log(JSON.stringify({ both: sum([snap, wipe, other]), snap_only: sum([snap, other]),
+  const job = [{ key: "avdsnap:P", status: "done", size: 30, covered_by: "avdwipe:P" },
+    { key: "avdwipe:P", status: "done", size: 100, covered_by: null },
+    { key: "x", status: "done", size: 5, upper_bound: true },
+    { key: "y", status: "failed", size: 9 }];
+  console.log(JSON.stringify({ expected: expectedFreed(job), expected_failed_cover: expectedFreed(
+    [job[0], Object.assign({}, job[1], { status: "failed" })]),
+    both: sum([snap, wipe, other]), snap_only: sum([snap, other]),
     wipe_only: sum([wipe]), reversed: sum([wipe, snap]) }));
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });
 """
@@ -511,7 +517,8 @@ class PageSumTests(unittest.TestCase):
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         r = json.loads(out.stdout.strip().splitlines()[-1])
-        self.assertEqual(r, {"both": 105, "snap_only": 35, "wipe_only": 100, "reversed": 100})
+        self.assertEqual(r, {"both": 105, "snap_only": 35, "wipe_only": 100, "reversed": 100,
+                                  "expected": 100, "expected_failed_cover": 30})
 
 
 # ---------------------------------------------------------------- leftover temp folders
