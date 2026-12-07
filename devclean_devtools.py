@@ -23,11 +23,19 @@ holding a socket, a FIFO or another filesystem: something may still use it. When
 can't finish (an error, more than TMP_MAX_ENTRIES) the entry isn't offered. The temp root is
 the only place outside home the gate accepts (`tmp_allowed`): its direct children only.
 
+NDK versions (`ndk:<version>`, `ndk:ndk-bundle`), Dart and Flutter (`pubcache`, `dartserver`,
+`fvm:<version>`) and argos-translate (`argos-models`, `argos-cache`) are in the sections of
+those names below. A PinFinder rides on the project walk and reads the NDK and fvm pins the
+projects state; `allowed_path` is the gate's list of exactly their targets.
+
 Imports devclean_core at load; the core imports this module only on first use.
 """
 
+import json
 import os
+import re
 import stat
+import time
 from typing import Optional
 
 import devclean_core as core
@@ -35,6 +43,7 @@ from devclean_core import CAUTION, PROTECTED, Item
 
 ANDROID = "Android"
 TEMP = "Temp"
+FLUTTER = "Flutter"
 
 # What Wipe Data removes from an emulator's folder, by exact name (never a glob). Confirmed
 # 2026-12-07 against the sources:
@@ -67,11 +76,38 @@ TMP_MAX_ENTRIES = 50_000        # a bigger entry isn't walked to the end, so it 
 TMP_COST = "Leftover files from tools and scripts. Something that is still using it may fail."
 TMP_RESTORE = "Can't be restored. The tool that made it creates it again if it needs it."
 
-# key prefix -> (cost tag, cost text, restore text)
+NDK_COST = "A project that needs this NDK downloads it again on its next build."
+NDK_RESTORE = "Download it again in Android Studio \u203a SDK Manager, or the next build does."
+FVM_COST = "The Flutter SDK has to be installed again before a project that uses it builds."
+PUB_COST = "Packages download again on the next `flutter pub get`."
+DARTSERVER_COST = "The editor rebuilds it, slower the first time."
+ARGOS_MODELS_COST = "Offline translation stops working until the language packages are installed again."
+NDK_NEWEST_WARNING = "The newest NDK. It downloads again on the next build that needs it."
+FLUTTER_NDK_WARNING = "A Flutter project may use this NDK."
+
+
+def _download(it: Item) -> str:
+    """Cost tag of a row that downloads again: its size, known only after the scan measured it."""
+    return f"{core.human(it.size)} DL"
+
+
+def _fvm_restore(it: Item) -> str:
+    return f"Run `fvm install {it.key[len('fvm:'):]}`."
+
+
+# key prefix -> (cost tag, cost text, restore text). The tag and the restore text may be a
+# function of the row (a size, a version); cost() and restore() call it.
 TEXTS = {
     "avdsnap:": ("~1 MIN", SNAPSHOT_COST, SNAPSHOT_RESTORE),
     "avdwipe:": ("RESET", WIPE_COST, WIPE_RESTORE),
     "tmp:": ("CHECK", TMP_COST, TMP_RESTORE),
+    "ndk:": (_download, NDK_COST, NDK_RESTORE),
+    "pubcache": (_download, PUB_COST, "Run `flutter pub get`."),
+    "dartserver": ("SLOWER", DARTSERVER_COST, "Rebuilt by the editor."),
+    "fvm:": (_download, FVM_COST, _fvm_restore),
+    "argos-models": (_download, ARGOS_MODELS_COST,
+                     "Install the language packages again in the tool that uses them."),
+    "argos-cache": ("NO COST", "Downloaded again when it is needed.", "Downloaded again on demand."),
 }
 
 
@@ -86,11 +122,12 @@ def owns(it: Item) -> bool:
 
 def cost(it: Item) -> tuple:
     tag, text, _ = TEXTS[_prefix(it.key)]
-    return tag, text
+    return (tag(it) if callable(tag) else tag), text
 
 
 def restore(it: Item) -> str:
-    return TEXTS[_prefix(it.key)][2]
+    text = TEXTS[_prefix(it.key)][2]
+    return text(it) if callable(text) else text
 
 
 # ---------------------------------------------------------------- running emulators
@@ -375,6 +412,276 @@ def tmp_allowed(real: str, cfg) -> bool:
         return False
 
 
+# ---------------------------------------------------------------- NDK, Dart and Flutter, argos
+
+MAX_READ = 1_000_000                      # bytes read of one project file
+NDK_LITERAL_RE = re.compile(r"""ndkVersion\s*=?\s*["']([\d.]+)["']""")
+NDK_FLUTTER_RE = re.compile(r"ndkVersion\s*=?\s*flutter\.ndkVersion")
+NDK_PROPERTY_RE = re.compile(r"^\s*android\.ndkVersion\s*=\s*([\d.]+)\s*$", re.M)
+NDK_ASSIGN_RE = re.compile(r"""\bndkVersion\b(?:\s*:\s*\w+)?\s*=\s*["']([\d.]+)["']""")
+NDK_NAME_RE = re.compile(r"^\d[\w.\-]*$")
+FVM_VERSION_RE = re.compile(r"^[A-Za-z0-9][\w.\-+@]*$")   # one folder name, never a path
+GRADLE_FILES = ("build.gradle", "build.gradle.kts")
+ARGOS_MODELS = (".local", "share", "argos-translate", "packages")
+ARGOS_CACHE = (".local", "cache", "argos-translate")
+PUB_FOLDERS = ("hosted", "git")           # never bin, global_packages or credentials.json
+
+
+def _read(path: str) -> Optional[str]:
+    """The text of a regular file that is not a symlink, else None."""
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, errors="ignore") as f:
+            return f.read(MAX_READ)
+    except OSError:
+        return None
+
+
+def _real_folder(path: str) -> bool:
+    """A folder with no symlink on the way: the only kind the gate accepts."""
+    return os.path.realpath(path) == path and os.path.isdir(path)
+
+
+def _add(table: dict, key: str, label: str) -> None:
+    labels = table.setdefault(key, [])
+    if label not in labels:
+        labels.append(label)
+
+
+class PinFinder:
+    """Reads the NDK and fvm pins of the projects while the project walk runs (`visit` is
+    called for every folder, see find_projects). Reads only files the walk lists, plus the
+    android/app files of a Flutter project's own folder (the walk may not reach them).
+
+    - ndk_pins: version -> project labels, from a literal `ndkVersion`;
+    - flutter_projects: (label, fvm version or None) of projects with `ndkVersion =
+      flutter.ndkVersion`; the fvm version is the nearest `.fvmrc` / `.fvm/fvm_config.json`
+      in the project's folder or above it, up to the project root;
+    - fvm_pins: version -> labels of the projects that pin it."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.ndk_pins = {}
+        self.fvm_pins = {}
+        self.flutter_projects = []
+        self._fvm_dirs = {}           # folder -> the fvm version its own file names
+        self._read_files = set()
+
+    @staticmethod
+    def _project(root: str, d: str) -> tuple:
+        """(label, folder) of the project that holds `d`: android/app and android are the
+        project's own subfolders. A project that is the root itself is named by the root."""
+        rel = os.path.relpath(d, root)
+        parts = [] if rel == "." else rel.split(os.sep)
+        if parts[-2:] == ["android", "app"]:
+            parts = parts[:-2]
+        elif parts[-1:] == ["android"]:
+            parts = parts[:-1]
+        return (os.sep.join(parts) or os.path.basename(root)), os.path.join(root, *parts)
+
+    def visit(self, root: str, dp: str, dn: list, fn: list) -> None:
+        if ".fvmrc" in fn:
+            self._fvm(root, dp, os.path.join(dp, ".fvmrc"), "flutter")
+        if ".fvm" in dn:
+            self._fvm(root, dp, os.path.join(dp, ".fvm", "fvm_config.json"), "flutterSdkVersion")
+        for name in fn:
+            if name in GRADLE_FILES or name == "gradle.properties":
+                self._file(root, dp, os.path.join(dp, name))
+        if "pubspec.yaml" in fn and "android" in dn:
+            for rel in [("android", "app", n) for n in GRADLE_FILES] + [("android", "gradle.properties")]:
+                self._file(root, dp, os.path.join(dp, *rel))
+
+    def _fvm(self, root: str, dp: str, path: str, field: str) -> None:
+        text = _read(path)
+        try:
+            version = json.loads(text)[field] if text else None
+        except (ValueError, KeyError, TypeError):
+            return
+        if isinstance(version, str) and FVM_VERSION_RE.match(version):
+            self._fvm_dirs[dp] = version
+            _add(self.fvm_pins, version, self._project(root, dp)[0])
+
+    def _file(self, root: str, dp: str, path: str) -> None:
+        if path in self._read_files:
+            return
+        text = _read(path)
+        if text is None:
+            return
+        self._read_files.add(path)
+        label, folder = self._project(root, os.path.dirname(path))
+        if os.path.basename(path) == "gradle.properties":
+            for v in NDK_PROPERTY_RE.findall(text):
+                _add(self.ndk_pins, v, label)
+            return
+        for v in NDK_LITERAL_RE.findall(text):
+            _add(self.ndk_pins, v, label)
+        if NDK_FLUTTER_RE.search(text) and all(l != label for l, _ in self.flutter_projects):
+            version = self._fvm_for(root, folder)
+            self.flutter_projects.append((label, version))
+            if version:
+                _add(self.fvm_pins, version, label)
+
+    def _fvm_for(self, root: str, folder: str) -> Optional[str]:
+        d = folder
+        while core.is_within(d, root):
+            if d in self._fvm_dirs:
+                return self._fvm_dirs[d]
+            if d == root:
+                break
+            d = os.path.dirname(d)
+        return None
+
+
+def flutter_ndk(flutter_root: str) -> Optional[str]:
+    """The NDK version a Flutter SDK's Gradle plugin picks: the first `ndkVersion = "x.y.z"`
+    assignment (Kotlin `val ndkVersion: String = "..."` or Groovy) under
+    packages/flutter_tools/gradle/, or None."""
+    top = os.path.join(flutter_root, "packages", "flutter_tools", "gradle")
+    if not os.path.isdir(top):
+        return None
+    for dirpath, dirnames, filenames in os.walk(top):
+        dirnames.sort()
+        for name in sorted(filenames):
+            text = _read(os.path.join(dirpath, name))
+            m = NDK_ASSIGN_RE.search(text) if text else None
+            if m:
+                return m.group(1)
+    return None
+
+
+def _flutter_root(cfg, env, fvm: Optional[str]) -> Optional[str]:
+    if fvm:
+        return os.path.join(cfg.home, "fvm", "versions", fvm)
+    try:
+        binary = env.find_tool("flutter")
+    except Exception:
+        return None
+    return os.path.dirname(os.path.dirname(os.path.realpath(binary))) if binary else None
+
+
+def scan_ndk(cfg, env, pins: Optional[PinFinder]) -> list:
+    """One "Check first" row per `<sdk>/ndk/<version>` and for `<sdk>/ndk-bundle`. `pins` is
+    the project walk's finder; None (the gate's rescan) adds no "used by" and no Flutter
+    warning, so a rescan never has more warning than the scan had."""
+    sdk = cfg.android_sdk
+    ndk_dir = os.path.join(sdk, "ndk")
+    names = []
+    if _real_folder(ndk_dir):
+        try:
+            names = [n for n in os.listdir(ndk_dir)
+                     if NDK_NAME_RE.match(n) and _real_folder(os.path.join(ndk_dir, n))]
+        except OSError:
+            names = []
+    newest = max(names, key=core.version_key) if names else None
+    bundle = os.path.join(sdk, "ndk-bundle")
+    if _real_folder(bundle):
+        names.append("ndk-bundle")
+    if not names:
+        return []
+
+    used = {v: set(labels) for v, labels in (pins.ndk_pins if pins else {}).items()}
+    unresolved, roots = False, {}
+    for label, fvm in (pins.flutter_projects if pins else []):
+        if fvm not in roots:
+            root = _flutter_root(cfg, env, fvm)
+            roots[fvm] = flutter_ndk(root) if root else None
+        if roots[fvm]:
+            used.setdefault(roots[fvm], set()).add(label)
+        else:
+            unresolved = True
+    items = []
+    for name in sorted(names, key=lambda n: (n == "ndk-bundle", core.version_key(n), n)):
+        path = bundle if name == "ndk-bundle" else os.path.join(ndk_dir, name)
+        projects = sorted(used.get(name, ()))
+        warnings = [NDK_NEWEST_WARNING] if name == newest else []
+        if projects:
+            who, many = core.plural_names(projects)
+            warnings.append(f"The {who} project{'s download' if many else ' downloads'} it again "
+                            "on the next build.")
+        if unresolved:
+            warnings.append(FLUTTER_NDK_WARNING)
+        note = ("used by " + ", ".join(projects)) if projects else (
+            "no project pins it" if pins is not None else "")
+        items.append(Item(key=f"ndk:{name}", category=ANDROID, label=f"NDK {name}", tier=CAUTION,
+                          path=path, note=note, warning=" ".join(warnings)))
+    return items
+
+
+def scan_dart(cfg, env, pins: Optional[PinFinder]) -> list:
+    """The pub package cache (hosted and git only), the Dart analysis cache and each fvm
+    Flutter version."""
+    items = []
+    pub = os.path.join(cfg.home, ".pub-cache")
+    folders = [os.path.join(pub, n) for n in PUB_FOLDERS if _real_folder(os.path.join(pub, n))]
+    if folders:
+        items.append(Item(key="pubcache", category=FLUTTER, label="Dart package cache",
+                          tier=CAUTION, kind="paths", path=pub, argv=["rm", "-rf", "--", *folders],
+                          note="downloaded packages; installed tools and logins stay"))
+    driver = os.path.join(cfg.home, ".dartServer", ".analysis-driver")
+    if _real_folder(driver) and _not_empty(driver):
+        items.append(Item(key="dartserver", category=FLUTTER, label="Dart analysis cache",
+                          tier=core.SAFE, path=driver, preselect=True,
+                          note="the editor rebuilds it"))
+    versions = os.path.join(cfg.home, "fvm", "versions")
+    if _real_folder(versions):
+        try:
+            names = sorted(os.listdir(versions), key=lambda n: (core.version_key(n), n))
+        except OSError:
+            names = []
+        for name in names:
+            path = os.path.join(versions, name)
+            if not _real_folder(path):
+                continue
+            projects = sorted((pins.fvm_pins if pins else {}).get(name, ()))
+            note = ("used by " + ", ".join(projects)) if projects else (
+                "no project pins it" if pins is not None else "")
+            items.append(Item(key=f"fvm:{name}", category=FLUTTER, label=f"Flutter {name} (fvm)",
+                              tier=CAUTION, path=path, note=note))
+    return items
+
+
+def scan_argos(cfg) -> list:
+    """argos-translate's installed language packages (Check first, "AI models") and its
+    download cache (preselected, "Cache")."""
+    items = []
+    models = os.path.join(cfg.home, *ARGOS_MODELS)
+    if _real_folder(models) and _not_empty(models):
+        newest = 0.0
+        try:
+            with os.scandir(models) as entries:
+                for e in entries:
+                    newest = max(newest, e.stat(follow_symlinks=False).st_mtime)
+        except OSError:
+            pass
+        note = ("Last changed " + time.strftime("%Y-%m-%d", time.localtime(newest)) + ".") if newest else ""
+        items.append(Item(key="argos-models", category="AI models", label="argos-translate language packages",
+                          tier=CAUTION, path=models, note=note))
+    cache = os.path.join(cfg.home, *ARGOS_CACHE)
+    if _real_folder(cache) and _not_empty(cache):
+        items.append(Item(key="argos-cache", category="Cache", label="argos-translate download cache",
+                          tier=core.SAFE, path=cache, preselect=True, note="downloaded again on demand"))
+    return items
+
+
+def allowed_path(real: str, cfg) -> bool:
+    """The gate's list for these areas, exactly: a folder directly in `<sdk>/ndk`,
+    `<sdk>/ndk-bundle`, ~/.pub-cache/hosted and /git, ~/.dartServer/.analysis-driver, a
+    folder directly in ~/fvm/versions, and the two argos-translate folders. Never
+    ~/.pub-cache itself, bin, global_packages or credentials.json. `real` is the realpath
+    (validate_path checked no symlink is on the way)."""
+    if os.path.islink(real) or not os.path.isdir(real) or os.path.realpath(real) != real:
+        return False
+    home, sdk = cfg.home, cfg.android_sdk
+    exact = {os.path.join(sdk, "ndk-bundle"), os.path.join(home, ".dartServer", ".analysis-driver"),
+             os.path.join(home, *ARGOS_MODELS), os.path.join(home, *ARGOS_CACHE)}
+    exact |= {os.path.join(home, ".pub-cache", n) for n in PUB_FOLDERS}
+    if real in exact:
+        return True
+    parents = (os.path.join(sdk, "ndk"), os.path.join(home, "fvm", "versions"))
+    return os.path.dirname(real) in parents and bool(os.path.basename(real))
+
+
 def validate_fresh(it: Item, fresh: Item) -> None:
     """A temp row whose newest mtime or size changed since the scan isn't the one the user
     saw. Raises UnsafeTarget(SITUATION_CHANGED)."""
@@ -390,6 +697,13 @@ RESCAN = {
     "avdwipe:": lambda key, cfg, env, now: scan_avds(cfg, env, sizes=False),
     # The entry named in the key, found by listing the temp root (no path built from it).
     "tmp:": lambda key, cfg, env, now: scan_tmp(cfg, env, now, only=key[len("tmp:"):]),
+    # Rescans have no project walk: pins=None, so they add no note and no warning.
+    "ndk:": lambda key, cfg, env, now: scan_ndk(cfg, env, None),
+    "pubcache": lambda key, cfg, env, now: scan_dart(cfg, env, None),
+    "dartserver": lambda key, cfg, env, now: scan_dart(cfg, env, None),
+    "fvm:": lambda key, cfg, env, now: scan_dart(cfg, env, None),
+    "argos-models": lambda key, cfg, env, now: scan_argos(cfg),
+    "argos-cache": lambda key, cfg, env, now: scan_argos(cfg),
 }
 
 

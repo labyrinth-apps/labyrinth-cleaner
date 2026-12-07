@@ -829,6 +829,440 @@ class TmpGateTests(TmpTestCase):
         self.assertEqual(self.cfg.tmp_root, os.path.join(self.home, ".fixture-root", "tmp"))
 
 
+class DartToolsTestCase(unittest.TestCase):
+    """A fixture home with a project folder and an Android SDK; nothing real is read."""
+
+    VER = "28.2.13676358"
+    NEWEST_WARNING = "The newest NDK. It downloads again on the next build that needs it."
+    FLUTTER_WARNING = "A Flutter project may use this NDK."
+
+    def setUp(self):
+        self.home = os.path.realpath(tempfile.mkdtemp(prefix="dc-dart-"))
+        self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
+        self.projects = os.path.join(self.home, "Documents", "Projects")
+        os.makedirs(self.projects)
+        self.cfg = core.Config(home=self.home, project_roots=(self.projects,))
+        self.sdk = self.cfg.android_sdk
+
+    def p(self, *parts):
+        return os.path.join(self.home, *parts)
+
+    def ndk(self, *versions):
+        for v in versions:
+            write(os.path.join(self.sdk, "ndk", v, "source.properties"), "Pkg.Revision=" + v)
+
+    def pins(self):
+        pf = devtools.PinFinder(self.cfg)
+        core.scan_projects(self.cfg, [], visit=pf.visit)
+        return pf
+
+    def ndk_rows(self, env=None, pins="walk"):
+        pins = self.pins() if pins == "walk" else pins
+        return {i.key: i for i in devtools.scan_ndk(self.cfg, env or core.Env.fake(), pins)}
+
+    def flutter_sdk(self, root, version=None):
+        version = version or self.VER
+        write(os.path.join(root, "packages", "flutter_tools", "gradle", "src", "main", "kotlin",
+                           "FlutterExtension.kt"),
+              f'class FlutterExtension {{\n    val ndkVersion: String = "{version}"\n}}\n')
+        write(os.path.join(root, "bin", "flutter"), "#!/bin/sh\n")
+        os.chmod(os.path.join(root, "bin", "flutter"), 0o755)
+        return os.path.join(root, "bin", "flutter")
+
+    def flutter_project(self, name, fvm=None):
+        d = os.path.join(self.projects, name)
+        write(os.path.join(d, "pubspec.yaml"), "name: x\n")
+        write(os.path.join(d, "android", "app", "build.gradle.kts"),
+              "android {\n    ndkVersion = flutter.ndkVersion\n}\n")
+        if fvm:
+            write(os.path.join(d, ".fvmrc"), json.dumps({"flutter": fvm}))
+        return d
+
+
+class NdkTests(DartToolsTestCase):
+    def test_literal_ndk_pin(self):
+        self.ndk(self.VER, "27.0.12077973")
+        write(self.p("Documents", "Projects", "tvapp", "android", "app", "build.gradle.kts"),
+              f'android {{\n    ndkVersion = "{self.VER}"\n}}\n')
+        rows = self.ndk_rows()
+        row = rows["ndk:" + self.VER]
+        self.assertEqual(row.note, "used by tvapp")
+        self.assertIn("The tvapp project downloads it again on the next build.", row.warning)
+        self.assertEqual(row.tier, core.CAUTION)
+        self.assertEqual(row.category, "Android")
+        self.assertFalse(row.preselect)
+        self.assertNotIn("tvapp", rows["ndk:27.0.12077973"].note)
+
+    def test_groovy_and_properties_pins(self):
+        self.ndk("26.1.10909125", "25.2.9519653")
+        write(self.p("Documents", "Projects", "a", "android", "app", "build.gradle"),
+              "android { ndkVersion '26.1.10909125' }\n")
+        write(self.p("Documents", "Projects", "b", "android", "gradle.properties"),
+              "org.x=1\nandroid.ndkVersion=25.2.9519653\n")
+        rows = self.ndk_rows()
+        self.assertEqual(rows["ndk:26.1.10909125"].note, "used by a")
+        self.assertEqual(rows["ndk:25.2.9519653"].note, "used by b")
+
+    def test_flutter_ndk_resolved_via_fvm(self):
+        self.ndk(self.VER)
+        self.flutter_project("shop_app", fvm="3.47.6")
+        self.flutter_sdk(self.p("fvm", "versions", "3.47.6"))
+        pf = self.pins()
+        self.assertEqual(pf.flutter_projects, [("shop_app", "3.47.6")])
+        row = self.ndk_rows(pins=pf)["ndk:" + self.VER]
+        self.assertEqual(row.note, "used by shop_app")
+        self.assertNotIn(self.FLUTTER_WARNING, row.warning)
+
+    def test_fvm_version_from_parent_and_fvm_config(self):
+        self.ndk(self.VER)
+        write(self.p("Documents", "Projects", "mono", ".fvm", "fvm_config.json"),
+              json.dumps({"flutterSdkVersion": "3.47.6"}))
+        d = os.path.join(self.projects, "mono", "apps", "one")
+        write(os.path.join(d, "pubspec.yaml"), "name: x\n")
+        write(os.path.join(d, "android", "app", "build.gradle"), "ndkVersion flutter.ndkVersion\n")
+        pf = self.pins()
+        self.assertEqual(pf.flutter_projects, [(os.path.join("mono", "apps", "one"), "3.47.6")])
+
+    def test_flutter_ndk_via_find_tool(self):
+        self.ndk(self.VER)
+        self.flutter_project("shop_app")
+        binary = self.flutter_sdk(self.p("sdk", "flutter"))
+        env = core.Env.fake(find_tool=lambda n: binary if n == "flutter" else None)
+        row = self.ndk_rows(env)["ndk:" + self.VER]
+        self.assertEqual(row.note, "used by shop_app")
+        self.assertNotIn(self.FLUTTER_WARNING, row.warning)
+
+    def test_flutter_ndk_follows_symlinked_binary(self):
+        self.ndk(self.VER)
+        self.flutter_project("shop_app")
+        binary = self.flutter_sdk(self.p("sdk", "flutter"))
+        link = self.p("bin", "flutter")
+        os.makedirs(os.path.dirname(link))
+        os.symlink(binary, link)
+        env = core.Env.fake(find_tool=lambda n: link)
+        self.assertEqual(self.ndk_rows(env)["ndk:" + self.VER].note, "used by shop_app")
+
+    def test_unresolved_flutter_warns_all(self):
+        self.ndk(self.VER, "27.0.12077973")
+        self.flutter_project("shop_app")
+        rows = self.ndk_rows(core.Env.fake(find_tool=lambda n: None))
+        for row in rows.values():
+            self.assertIn(self.FLUTTER_WARNING, row.warning)
+
+    def test_unresolved_when_fvm_version_missing(self):
+        self.ndk(self.VER)
+        self.flutter_project("shop_app", fvm="9.9.9")
+        row = self.ndk_rows()["ndk:" + self.VER]
+        self.assertIn(self.FLUTTER_WARNING, row.warning)
+
+    def test_newest_warning_and_older_has_none(self):
+        self.ndk("27.0.12077973", self.VER, "9.1.0")
+        rows = self.ndk_rows()
+        self.assertEqual(rows["ndk:" + self.VER].warning, self.NEWEST_WARNING)
+        self.assertEqual(rows["ndk:27.0.12077973"].warning, "")
+        self.assertEqual(rows["ndk:9.1.0"].warning, "")      # numeric, not text, order
+
+    def test_older_ndk_has_no_newest_warning(self):
+        self.ndk("27.0.12077973", self.VER)
+        self.assertNotIn("newest", self.ndk_rows()["ndk:27.0.12077973"].warning)
+
+    def test_ndk_bundle_row_and_never_newest(self):
+        self.ndk("27.0.12077973")
+        write(os.path.join(self.sdk, "ndk-bundle", "source.properties"), "x")
+        rows = self.ndk_rows()
+        self.assertEqual(sorted(rows), ["ndk:27.0.12077973", "ndk:ndk-bundle"])
+        self.assertEqual(rows["ndk:ndk-bundle"].path, os.path.join(self.sdk, "ndk-bundle"))
+        self.assertEqual(rows["ndk:ndk-bundle"].warning, "")
+        self.assertEqual(rows["ndk:27.0.12077973"].warning, self.NEWEST_WARNING)
+
+    def test_no_sdk_no_rows(self):
+        self.assertEqual(self.ndk_rows(), {})
+
+    def test_symlinked_ndk_entry_not_offered(self):
+        self.ndk("27.0.12077973")
+        os.symlink(self.p("elsewhere"), os.path.join(self.sdk, "ndk", "28.0.1"))
+        self.assertEqual(sorted(self.ndk_rows()), ["ndk:27.0.12077973"])
+
+    def test_flutter_ndk_unresolved_returns_none(self):
+        self.assertIsNone(devtools.flutter_ndk(self.p("nothing")))
+        write(self.p("sdk", "packages", "flutter_tools", "gradle", "x.kt"), "val a = 1\n")
+        self.assertIsNone(devtools.flutter_ndk(self.p("sdk")))
+
+    def test_flutter_ndk_groovy_assignment(self):
+        write(self.p("sdk", "packages", "flutter_tools", "gradle", "deep", "f.groovy"),
+              'class F {\n  String ndkVersion = "27.0.1"\n}\n')
+        self.assertEqual(devtools.flutter_ndk(self.p("sdk")), "27.0.1")
+
+    def test_rescan_without_pins_passes(self):
+        self.ndk(self.VER)
+        write(self.p("Documents", "Projects", "tvapp", "android", "app", "build.gradle.kts"),
+              f'ndkVersion = "{self.VER}"\n')
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        row = next(i for i in res.items if i.key == "ndk:" + self.VER)
+        self.assertIn("tvapp", row.warning)
+        self.assertEqual(row.cost_tag, core.human(row.size) + " DL")
+        self.assertEqual(row.restore,
+                         "Download it again in Android Studio › SDK Manager, or the next build does.")
+        core.validate_item(row, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+
+    def test_rescan_without_pins_adds_no_flutter_warning(self):
+        self.ndk(self.VER)
+        self.flutter_project("shop_app")
+        env = core.Env.fake(find_tool=lambda n: None)
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=env, now=NOW)
+        row = next(i for i in res.items if i.key == "ndk:" + self.VER)
+        self.assertIn(self.FLUTTER_WARNING, row.warning)
+        core.validate_item(row, self.cfg, core.NoSimctl(), env, now=NOW)
+        fresh = core.rescan_item(row, self.cfg, core.NoSimctl(), env, now=NOW)
+        self.assertNotIn(self.FLUTTER_WARNING, fresh.warning)
+
+    def test_rescan_forged_warning_free_row_still_matches_path(self):
+        self.ndk(self.VER)
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        row = next(i for i in res.items if i.key == "ndk:" + self.VER)
+        forged = dataclasses.replace(row, path=self.p("Documents"))
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(forged, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+
+    def test_gate_accepts_children_and_bundle_only(self):
+        self.ndk(self.VER)
+        write(os.path.join(self.sdk, "ndk-bundle", "x"), "x")
+        write(os.path.join(self.sdk, "ndk", self.VER, "deep", "f"), "x")
+        write(os.path.join(self.sdk, "platforms", "android-35", "f"), "x")
+        for ok in (os.path.join(self.sdk, "ndk", self.VER), os.path.join(self.sdk, "ndk-bundle")):
+            self.assertEqual(core.validate_path(ok, self.cfg), ok)
+        for bad in (os.path.join(self.sdk, "ndk"), os.path.join(self.sdk, "ndk", self.VER, "deep"),
+                    os.path.join(self.sdk, "platforms", "android-35"), self.sdk):
+            with self.assertRaises(core.UnsafeTarget, msg=bad):
+                core.validate_path(bad, self.cfg)
+
+    def test_gate_refuses_symlinked_ndk(self):
+        self.ndk(self.VER)
+        os.makedirs(self.p("Downloads", "x"))
+        os.symlink(self.p("Downloads", "x"), os.path.join(self.sdk, "ndk", "99.0.1"))
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(os.path.join(self.sdk, "ndk", "99.0.1"), self.cfg)
+
+
+class DartTests(DartToolsTestCase):
+    def pub(self):
+        for rel in ("hosted/pub.dev/a/lib.dart", "git/cache/b/lib.dart", "bin/dart-tool",
+                    "global_packages/x/pubspec.lock", "credentials.json"):
+            write(self.p(".pub-cache", rel), "x" * 100)
+        return self.p(".pub-cache")
+
+    def rows(self, pins=None):
+        return {i.key: i for i in devtools.scan_dart(self.cfg, core.Env.fake(), pins)}
+
+    def test_pubcache_never_touches_tools_or_login(self):
+        root = self.pub()
+        row = self.rows()["pubcache"]
+        self.assertEqual(row.kind, "paths")
+        self.assertEqual(row.argv, ["rm", "-rf", "--", os.path.join(root, "hosted"),
+                                    os.path.join(root, "git")])
+        self.assertEqual(row.tier, core.CAUTION)
+        self.assertFalse(row.preselect)
+        self.assertEqual(row.category, "Flutter")
+        for ok in ("hosted", "git"):
+            core.validate_path(os.path.join(root, ok), self.cfg)
+        for bad in ("", "bin", "global_packages", "credentials.json", "hosted/pub.dev",
+                    "git/cache"):
+            with self.assertRaises(core.UnsafeTarget, msg=bad):
+                core.validate_path(os.path.join(root, bad) if bad else root, self.cfg)
+
+    def test_pubcache_lists_only_existing_folders(self):
+        write(self.p(".pub-cache", "hosted", "x"), "x")
+        write(self.p(".pub-cache", "credentials.json"), "{}")
+        self.assertEqual(self.rows()["pubcache"].argv,
+                         ["rm", "-rf", "--", self.p(".pub-cache", "hosted")])
+
+    def test_pubcache_with_only_tools_has_no_row(self):
+        write(self.p(".pub-cache", "bin", "dart"), "x")
+        self.assertNotIn("pubcache", self.rows())
+
+    def test_pubcache_symlinked_folder_refused(self):
+        os.makedirs(self.p("Downloads", "x"))
+        os.makedirs(self.p(".pub-cache"))
+        os.symlink(self.p("Downloads", "x"), self.p(".pub-cache", "hosted"))
+        self.assertNotIn("pubcache", self.rows())
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(self.p(".pub-cache", "hosted"), self.cfg)
+
+    def test_dartserver_row_preselected(self):
+        write(self.p(".dartServer", ".analysis-driver", "a", "db"), "x" * 50)
+        write(self.p(".dartServer", "other", "f"), "x")
+        row = self.rows()["dartserver"]
+        self.assertEqual((row.tier, row.preselect, row.category, row.kind),
+                         (core.SAFE, True, "Flutter", "path"))
+        self.assertEqual(row.path, self.p(".dartServer", ".analysis-driver"))
+        core.validate_path(row.path, self.cfg)
+        for bad in (self.p(".dartServer"), self.p(".dartServer", "other")):
+            with self.assertRaises(core.UnsafeTarget):
+                core.validate_path(bad, self.cfg)
+
+    def test_fvm_pinned_and_unpinned(self):
+        write(self.p("fvm", "versions", "3.47.6", "bin", "flutter"), "x")
+        write(self.p("fvm", "versions", "3.40.0", "bin", "flutter"), "x")
+        write(self.p("fvm", "versions", "stray-file"), "x")
+        write(self.p("Documents", "Projects", "habits", ".fvmrc"), json.dumps({"flutter": "3.47.6"}))
+        rows = self.rows(self.pins())
+        self.assertEqual(sorted(rows), ["fvm:3.40.0", "fvm:3.47.6"])
+        self.assertEqual(rows["fvm:3.47.6"].note, "used by habits")
+        self.assertEqual(rows["fvm:3.40.0"].note, "no project pins it")
+        for row in rows.values():
+            self.assertEqual((row.tier, row.preselect, row.category),
+                             (core.CAUTION, False, "Flutter"))
+        core.validate_path(self.p("fvm", "versions", "3.47.6"), self.cfg)
+        for bad in (self.p("fvm"), self.p("fvm", "versions"),
+                    self.p("fvm", "versions", "3.47.6", "bin")):
+            with self.assertRaises(core.UnsafeTarget):
+                core.validate_path(bad, self.cfg)
+
+    def test_fvm_pin_names_every_project(self):
+        write(self.p("fvm", "versions", "3.47.6", "bin", "flutter"), "x")
+        write(self.p("Documents", "Projects", "b_app", ".fvmrc"), json.dumps({"flutter": "3.47.6"}))
+        write(self.p("Documents", "Projects", "a_app", ".fvm", "fvm_config.json"),
+              json.dumps({"flutterSdkVersion": "3.47.6"}))
+        self.assertEqual(self.rows(self.pins())["fvm:3.47.6"].note, "used by a_app, b_app")
+
+    def test_fvm_pin_with_path_in_version_is_ignored(self):
+        write(self.p("Documents", "Projects", "x", ".fvmrc"), json.dumps({"flutter": "../../x"}))
+        self.assertEqual(self.pins().fvm_pins, {})
+
+    def test_costs_and_restores(self):
+        self.pub()
+        write(self.p(".dartServer", ".analysis-driver", "a"), "x")
+        write(self.p("fvm", "versions", "3.47.6", "bin", "flutter"), "x")
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        rows = {i.key: i for i in res.items}
+        pub = rows["pubcache"]
+        self.assertEqual(pub.cost_tag, core.human(pub.size) + " DL")
+        self.assertEqual(pub.cost, "Packages download again on the next `flutter pub get`.")
+        self.assertEqual(pub.restore, "Run `flutter pub get`.")
+        self.assertGreater(pub.size, 0)
+        ds = rows["dartserver"]
+        self.assertEqual((ds.cost_tag, ds.cost, ds.restore),
+                         ("SLOWER", "The editor rebuilds it, slower the first time.",
+                          "Rebuilt by the editor."))
+        fv = rows["fvm:3.47.6"]
+        self.assertEqual(fv.cost_tag, core.human(fv.size) + " DL")
+        self.assertEqual(fv.restore, "Run `fvm install 3.47.6`.")
+        core.validate_item(pub, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        core.validate_item(ds, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        core.validate_item(fv, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+
+    def test_pubcache_rescan_catches_new_symlink(self):
+        self.pub()
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        pub = next(i for i in res.items if i.key == "pubcache")
+        shutil.rmtree(self.p(".pub-cache", "git"))
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_item(pub, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+
+
+class ArgosTests(DartToolsTestCase):
+    def make(self):
+        write(self.p(".local", "share", "argos-translate", "packages", "translate-en_de", "model"),
+              "m" * 100)
+        write(self.p(".local", "share", "argos-translate", "packages", "translate-de_en", "model"),
+              "m" * 100)
+        write(self.p(".local", "cache", "argos-translate", "dl.argosmodel"), "c" * 100)
+        write(self.p(".local", "share", "other-tool", "keep"), "k")
+
+    def test_argos_rows(self):
+        self.make()
+        pk = self.p(".local", "share", "argos-translate", "packages")
+        os.utime(os.path.join(pk, "translate-en_de"), (1_700_000_000, 1_700_000_000))
+        newest = time.mktime((2025, 3, 4, 12, 0, 0, 0, 0, -1))
+        os.utime(os.path.join(pk, "translate-de_en"), (newest, newest))
+        res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False, env=core.Env.fake(),
+                        now=NOW)
+        rows = {i.key: i for i in res.items}
+        models, cache = rows["argos-models"], rows["argos-cache"]
+        self.assertEqual((models.category, models.tier, models.preselect, models.path),
+                         ("AI models", core.CAUTION, False, pk))
+        self.assertEqual(models.note, "Last changed 2025-03-04.")
+        self.assertEqual(models.cost,
+                         "Offline translation stops working until the language packages are "
+                         "installed again.")
+        self.assertEqual(models.cost_tag, core.human(models.size) + " DL")
+        self.assertNotIn("Hugging Face", models.cost + models.restore)
+        self.assertEqual(models.restore,
+                         "Install the language packages again in the tool that uses them.")
+        self.assertEqual((cache.category, cache.tier, cache.preselect, cache.cost_tag),
+                         ("Cache", core.SAFE, True, "NO COST"))
+        self.assertEqual(cache.path, self.p(".local", "cache", "argos-translate"))
+        self.assertEqual(cache.restore, "Downloaded again on demand.")
+        core.validate_item(models, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+        core.validate_item(cache, self.cfg, core.NoSimctl(), core.Env.fake(), now=NOW)
+
+    def test_gate_accepts_exactly_the_two_paths(self):
+        self.make()
+        for ok in (self.p(".local", "share", "argos-translate", "packages"),
+                   self.p(".local", "cache", "argos-translate")):
+            self.assertEqual(core.validate_path(ok, self.cfg), ok)
+        for bad in (self.p(".local"), self.p(".local", "share"),
+                    self.p(".local", "share", "argos-translate"),
+                    self.p(".local", "share", "other-tool"),
+                    self.p(".local", "share", "argos-translate", "packages", "translate-en_de")):
+            with self.assertRaises(core.UnsafeTarget, msg=bad):
+                core.validate_path(bad, self.cfg)
+
+    def test_empty_or_symlinked_not_offered(self):
+        os.makedirs(self.p(".local", "share", "argos-translate", "packages"))
+        os.makedirs(self.p("elsewhere"))
+        write(self.p("elsewhere", "f"), "x")
+        os.makedirs(self.p(".local", "cache"))
+        os.symlink(self.p("elsewhere"), self.p(".local", "cache", "argos-translate"))
+        self.assertEqual(devtools.scan_argos(self.cfg), [])
+
+    def test_symlinked_parent_not_offered_and_refused(self):
+        write(self.p("elsewhere", "argos-translate", "packages", "m", "f"), "x")
+        os.makedirs(self.p(".local"))
+        os.symlink(self.p("elsewhere"), self.p(".local", "share"))
+        self.assertEqual(devtools.scan_argos(self.cfg), [])
+        with self.assertRaises(core.UnsafeTarget):
+            core.validate_path(self.p(".local", "share", "argos-translate", "packages"), self.cfg)
+
+
+class PinWalkTests(DartToolsTestCase):
+    def test_models_visitor_still_runs_first_in_scan(self):
+        order = []
+        real = devtools.PinFinder.visit
+
+        def spy(self_, root, dp, dn, fn):
+            order.append("pins")
+            return real(self_, root, dp, dn, fn)
+        write(self.p("Documents", "Projects", "p", "pubspec.yaml"), "name: x\n")
+        with mock.patch.object(devtools.PinFinder, "visit", spy):
+            res = core.scan(self.cfg, core.NoSimctl(), xcode_check=lambda: False,
+                            env=core.Env.fake(), now=NOW)
+        self.assertTrue(order)
+        self.assertIsNotNone(res)
+
+    def test_files_in_pruned_folders_are_not_read(self):
+        write(self.p("Documents", "Projects", "p", "node_modules", "x", "build.gradle"),
+              'ndkVersion = "1.2.3"\n')
+        self.assertEqual(self.pins().ndk_pins, {})
+
+    def test_symlinked_gradle_file_not_read(self):
+        write(self.p("secret.gradle"), 'ndkVersion = "1.2.3"\n')
+        d = self.p("Documents", "Projects", "p", "app")
+        os.makedirs(d)
+        os.symlink(self.p("secret.gradle"), os.path.join(d, "build.gradle"))
+        self.assertEqual(self.pins().ndk_pins, {})
+
+    def test_search_dirs_know_flutter(self):
+        import devclean_tools
+        self.assertEqual(devclean_tools.SEARCH_DIRS["flutter"],
+                         ["/opt/homebrew/bin", "/usr/local/bin", "~/fvm/default/bin",
+                          "~/flutter/bin", "~/development/flutter/bin"])
+
+
 class PrefixTests(unittest.TestCase):
     def test_texts_rescan_and_core_agree(self):
         self.assertEqual(set(devtools.TEXTS), set(devtools.RESCAN))

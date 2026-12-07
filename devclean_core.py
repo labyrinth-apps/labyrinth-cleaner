@@ -1746,13 +1746,22 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     # Model findings ride on the project walk (no second walk); Hugging Face items carry
     # their size already, so size_of below skips them.
     mf = _models().Finder(cfg, env)
-    items += scan_projects(cfg, project_warnings, visit=mf.visit)
+    pf = _devtools().PinFinder(cfg)
+
+    def visit(root, dirpath, dirnames, filenames):
+        mf.visit(root, dirpath, dirnames, filenames)    # first: it may prune dirnames
+        pf.visit(root, dirpath, dirnames, filenames)
+
+    items += scan_projects(cfg, project_warnings, visit=visit)
     items += scan_fixed(cfg, xr)
     items += scan_gradle_versions(cfg)
     items += scan_gradle_extras(cfg)
     items += scan_device_support(cfg)
     items += scan_android(cfg)
     items += _devtools().scan_avds(cfg, env, sizes=measure)
+    items += _devtools().scan_ndk(cfg, env, pf)
+    items += _devtools().scan_dart(cfg, env, pf)
+    items += _devtools().scan_argos(cfg)
     rt_items, warnings = scan_runtimes(cfg, sim)
     warnings = project_warnings + warnings
     items += rt_items
@@ -1874,6 +1883,9 @@ def validate_path(path: str, cfg: Config) -> str:
             raise UnsafeTarget(f"inside protected path {d}")
         if within_ci(d, real):
             raise UnsafeTarget(f"contains protected path {d}")
+    # NDK versions, the pub and Dart caches, fvm versions and argos-translate: exact targets.
+    if _devtools().allowed_path(real, cfg):
+        return real
 
     parent, base = os.path.dirname(real), os.path.basename(real)
 
@@ -2014,6 +2026,12 @@ RESCANNERS = {
     "avdsnap:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
     "avdwipe:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
     "tmp:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "ndk:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "pubcache": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "dartserver": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "fvm:": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "argos-models": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
+    "argos-cache": lambda key, cfg, sim, env, now: _devtools().rescan(key, cfg, env, now),
     "download:": _rescan_download,
     "archive:": lambda key, cfg, sim, env, now: scan_archives(cfg),
     "appcache:": lambda key, cfg, sim, env, now: _general().scan_app_caches(cfg, env),
