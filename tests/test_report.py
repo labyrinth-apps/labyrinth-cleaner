@@ -17,7 +17,7 @@ import devclean_core as core  # noqa: E402
 import devclean_report as rep  # noqa: E402
 from test_devclean import cfg_for, fixture_sim, make_home  # noqa: E402
 
-ZERO = dict.fromkeys(["sim_devices", "android_sdk", "android_avd", "gradle_modules"], 0)
+ZERO = dict.fromkeys(["sim_devices", "android_sdk", "android_avd"], 0)
 
 
 class ModelsSegmentTests(unittest.TestCase):
@@ -168,7 +168,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rep.segment_of(rt), "sim")
 
     def test_disk_map_sums_to_total(self):
-        extras = {"sim_devices": 10, "android_sdk": 20, "android_avd": 5, "gradle_modules": 7}
+        extras = {"sim_devices": 10, "android_sdk": 20, "android_avd": 5}
         segs = rep.disk_map(self.res, extras)
         self.assertEqual([s["id"] for s in segs], [i for i, _ in rep.SEGMENTS])
         self.assertEqual([s["label"] for s in segs], [lbl for _, lbl in rep.SEGMENTS])
@@ -371,7 +371,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rep.segment_of(by["ios-backups"]), "other")
         sim = next(i for i in self.res.items if i.kind == "simdevice")
         self.assertEqual(rep.segment_of(sim), "sim")
-        extras = {"sim_devices": 10, "android_sdk": 20, "android_avd": 5, "gradle_modules": 7}
+        extras = {"sim_devices": 10, "android_sdk": 20, "android_avd": 5}
         segs = rep.disk_map(self.res, extras)
         self.assertEqual([s["id"] for s in segs], [i for i, _ in rep.SEGMENTS])
         self.assertEqual(sum(s["bytes"] for s in segs), self.res.total_bytes)
@@ -432,7 +432,14 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(set(ex), set(ZERO))
         self.assertEqual(ex["android_sdk"], 0)
         self.assertEqual(ex["sim_devices"], 0)
-        self.assertGreater(ex["gradle_modules"], 0)
+
+    def test_disk_map_counts_modules_once(self):
+        mod = next(i for i in self.res.items if i.key == "gradle-modules")
+        mod.size = 12345
+        segs = {s["id"]: s for s in rep.disk_map(self.res, ZERO)}
+        want = sum(i.size or 0 for i in self.res.items if rep.segment_of(i) == "caches")
+        self.assertEqual(segs["caches"]["bytes"], want)
+        self.assertNotIn("gradle_modules", rep.measure_extras(cfg_for(self.home)))
 
 
 class NewSegmentTests(unittest.TestCase):

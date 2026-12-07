@@ -53,6 +53,8 @@ SIM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
 # Warnings: an item that carries one is offered (never preselected) and the
 # gate refuses it if a fresh scan shows a different warning.
 NEWEST_IOS_WARNING = "This is your newest iOS runtime. New simulators need it."
+GRADLE_WRAPPER_RE = re.compile(r"^gradle-(\d+(?:\.\d+)+(?:-[\w.]+)?)-(bin|all)$")
+JDK_ARCHIVE_SUFFIXES = (".tar.gz", ".zip")
 GRADLE_NEWEST_WARNING = "The version your projects probably use. It downloads again on the next build."
 DEVSUPPORT_NEWEST_WARNING = "Re-copied the next time you debug on that iPhone."
 ARCHIVE_WARNING = "Shipped builds. You need them to read crash reports for those versions."
@@ -767,6 +769,72 @@ def scan_gradle_versions(cfg: Config) -> list:
     return items
 
 
+def _file_bytes(path: str) -> int:
+    try:
+        return os.lstat(path).st_blocks * 512
+    except OSError:
+        return 0
+
+
+def scan_gradle_extras(cfg: Config) -> list:
+    """modules-2, wrapper distributions, downloaded JDKs and their download archives."""
+    gradle = os.path.dirname(cfg.gradle_caches)
+    items = []
+
+    def real_dir(p):
+        return os.path.isdir(p) and not os.path.islink(p)
+
+    modules = os.path.join(cfg.gradle_caches, "modules-2")
+    if real_dir(modules):
+        items.append(Item(key="gradle-modules", category="Gradle", label="Gradle downloaded libraries",
+                          tier=CAUTION, path=modules, note="libraries every project downloaded"))
+
+    dists = os.path.join(gradle, "wrapper", "dists")
+    if real_dir(dists):
+        names = sorted(n for n in os.listdir(dists) if real_dir(os.path.join(dists, n)))
+        keys = {n: version_key(m.group(1)) for n in names if (m := GRADLE_WRAPPER_RE.match(n))}
+        newest = max(keys.values()) if keys else None
+        for n in sorted(names, key=lambda n: (n not in keys, keys.get(n, ()), n)):
+            path = os.path.join(dists, n)
+            if n not in keys:
+                items.append(Item(key=f"gradlewrap:{n}", category="Gradle", label=f"Gradle wrapper {n}",
+                                  tier=CAUTION, path=path, note="not a Gradle version"))
+            elif keys[n] == newest:
+                items.append(Item(key=f"gradlewrap:{n}", category="Gradle", label=f"Gradle wrapper {n}",
+                                  tier=CAUTION, path=path, note="newest Gradle version",
+                                  warning=GRADLE_NEWEST_WARNING))
+            else:
+                items.append(Item(key=f"gradlewrap:{n}", category="Gradle", label=f"Gradle wrapper {n}",
+                                  tier=SAFE, path=path, note="older than the newest", preselect=True))
+
+    jdks = os.path.join(gradle, "jdks")
+    if real_dir(jdks):
+        archives = []
+        for n in sorted(os.listdir(jdks)):
+            path = os.path.join(jdks, n)
+            if real_dir(path):
+                argv = ["rm", "-rf", "--", path]
+                lock = path + ".reserved.lock"
+                if os.path.isfile(lock) and not os.path.islink(lock):
+                    argv.append(lock)
+                items.append(Item(key=f"gradlejdk:{n}", category="Gradle", label=f"Gradle JDK {n}",
+                                  tier=CAUTION, kind="paths", path=path, argv=argv,
+                                  note="a Java version Gradle downloaded"))
+            elif (n.endswith(JDK_ARCHIVE_SUFFIXES) and os.path.isfile(path)
+                  and not os.path.islink(path)):
+                archives.append(path)
+                lock = path + ".lock"
+                if os.path.isfile(lock) and not os.path.islink(lock):
+                    archives.append(lock)
+        if archives:
+            items.append(Item(key="gradle-jdk-archives", category="Gradle",
+                              label="Gradle JDK download archives", tier=OPTIN, kind="paths",
+                              path=jdks, argv=["rm", "-rf", "--", *archives],
+                              size=sum(_file_bytes(p) for p in archives),
+                              note="already unpacked, not read again"))
+    return items
+
+
 # ---------------------------------------------------------------- DeviceSupport
 
 def _build_is_release(build: str) -> bool:
@@ -1331,6 +1399,12 @@ def cost_for(it: Item) -> tuple:
         return (tag or f"{human(it.size)} DL"), text
     if it.key.startswith("gradle:"):
         return "~2 MIN", f"Re-downloaded only if a project still uses Gradle {it.key[7:]}."
+    if it.key == "gradle-modules":
+        return "~5 MIN", "Every project downloads its libraries again on the next build."
+    if it.key.startswith("gradlewrap:"):
+        return "~1 MIN", "Gradle downloads this version again if a project still uses it."
+    if it.key.startswith("gradlejdk:") or it.key == "gradle-jdk-archives":
+        return "~2 MIN", "Gradle downloads this Java version again when a project needs it."
     if it.key == "derived-data":
         return "~5 MIN", "Xcode re-indexes and rebuilds."
     if it.category == "Flutter":
@@ -1426,8 +1500,12 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         restore = "Rebuilt automatically by the next build."
     elif it.key.endswith("/node_modules"):
         restore = "Run `npm install` to get it back."
-    elif it.key.startswith("gradle:"):
+    elif it.key.startswith(("gradle:", "gradlewrap:")):
         restore = "Downloaded again by the next build that needs it."
+    elif it.key == "gradle-modules":
+        restore = "Downloaded again by the next build."
+    elif it.key.startswith("gradlejdk:") or it.key == "gradle-jdk-archives":
+        restore = "Downloaded again when a project needs that Java version."
     elif it.category == "DeviceSupport":
         restore = "Re-copied from the iPhone the next time you debug on it."
     elif it.category == "Android":
@@ -1498,6 +1576,8 @@ def execution_order(items: list) -> list:
                       lambda i: (i.key == "brew:cleanup", i.key))
     ordered = _refill(ordered, lambda i: "gradle" if i.key.startswith("gradle:") else None,
                       lambda i: version_key(i.key[len("gradle:"):]))
+    ordered = _refill(ordered, lambda i: "gradlewrap" if i.key.startswith("gradlewrap:") else None,
+                      lambda i: (version_key(i.key[len("gradlewrap:"):]), i.key))
 
     def model(i):
         if not i.key.startswith("devsupport:"):
@@ -1578,6 +1658,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += scan_projects(cfg, project_warnings, visit=mf.visit)
     items += scan_fixed(cfg, xr)
     items += scan_gradle_versions(cfg)
+    items += scan_gradle_extras(cfg)
     items += scan_device_support(cfg)
     items += scan_android(cfg)
     rt_items, warnings = scan_runtimes(cfg, sim)
@@ -1718,6 +1799,16 @@ def validate_path(path: str, cfg: Config) -> str:
     # 3. Old Gradle version caches
     if parent == os.path.realpath(cfg.gradle_caches) and GRADLE_VERSION_RE.match(base):
         return real
+    # 3b. The rest of ~/.gradle: libraries, wrapper distributions, JDKs and their archives.
+    # Never ~/.gradle itself, gradle.properties, init.d or the folders that hold these.
+    gradle = os.path.realpath(os.path.dirname(cfg.gradle_caches))
+    if real == os.path.join(os.path.realpath(cfg.gradle_caches), "modules-2"):
+        return real
+    if parent == os.path.join(gradle, "wrapper", "dists") and os.path.isdir(real):
+        return real
+    if parent == os.path.join(gradle, "jdks") and (
+            os.path.isdir(real) or base.endswith((".reserved.lock", ".lock") + JDK_ARCHIVE_SUFFIXES)):
+        return real
     # 4. iOS DeviceSupport entries
     if parent == os.path.realpath(cfg.device_support_dir):
         return real
@@ -1812,6 +1903,10 @@ RESCANNERS = {
     "simctl-unavailable": lambda key, cfg, sim, env, now: scan_runtimes(cfg, sim)[0],
     "simdevice:": lambda key, cfg, sim, env, now: scan_simulators(cfg, sim),
     "gradle:": lambda key, cfg, sim, env, now: scan_gradle_versions(cfg),
+    "gradlewrap:": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
+    "gradlejdk:": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
+    "gradle-jdk-archives": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
+    "gradle-modules": lambda key, cfg, sim, env, now: scan_gradle_extras(cfg),
     "devsupport:": lambda key, cfg, sim, env, now: scan_device_support(cfg),
     "android:": lambda key, cfg, sim, env, now: scan_android(cfg),
     "download:": _rescan_download,

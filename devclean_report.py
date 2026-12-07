@@ -176,7 +176,6 @@ def measure_extras(cfg: core.Config, measure=core.du_bytes) -> dict:
         "sim_devices": cfg.sim_devices_dir,
         "android_sdk": cfg.android_sdk,
         "android_avd": cfg.avd_dir,
-        "gradle_modules": os.path.join(cfg.gradle_caches, "modules-2"),
     }
 
     def one(p):
@@ -203,7 +202,6 @@ def disk_map(res: core.ScanResult, extras: dict) -> list:
     size["homebrew"] = res.homebrew_bytes
     size["sim"] += extras.get("sim_devices", 0)
     size["android"] = extras.get("android_sdk", 0) + extras.get("android_avd", 0)
-    size["caches"] += extras.get("gradle_modules", 0)
     used = res.total_bytes - res.free_bytes
     size["other"] = max(0, used - sum(size[s] for s in MEASURED))
     size["free"] = res.free_bytes
