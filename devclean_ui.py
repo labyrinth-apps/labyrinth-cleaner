@@ -146,11 +146,16 @@ class UIServer:
         with self._lock:
             owner = self._scan_inflight is None
             if owner:
-                self._scan_inflight = {"done": threading.Event(), "result": None, "error": None}
+                self._scan_inflight = {
+                    "done": threading.Event(),
+                    "result": None,
+                    "error": None,
+                    "progress": self._init_progress(),
+                }
             flight = self._scan_inflight
         if owner:
             try:
-                flight["result"] = self._do_scan()
+                flight["result"] = self._do_scan(flight)
             except Exception as e:  # reported to the page, server keeps running
                 flight["error"] = e
             finally:
@@ -163,13 +168,73 @@ class UIServer:
             raise flight["error"]
         return flight["result"]
 
-    def _do_scan(self) -> dict:
+    @staticmethod
+    def _init_progress() -> dict:
+        return {
+            "started_at": time.time(),
+            "phase": core.SCAN_PHASES[0][0],
+            "steps": [
+                {"id": sid, "label": label, "status": "active" if i == 0 else "pending", "count": 0}
+                for i, (sid, label) in enumerate(core.SCAN_PHASES)
+            ],
+            "found_items": 0,
+            "measured": 0,
+            "total_to_measure": 0,
+            "found_bytes": 0,
+        }
+
+    def scan_status(self) -> dict:
+        with self._lock:
+            flight = self._scan_inflight
+            if flight is None:
+                return {"running": False}
+            p = flight["progress"]
+            return {
+                "running": True,
+                "elapsed_s": round(max(0.0, time.time() - p["started_at"]), 1),
+                "phase": p["phase"],
+                "steps": [dict(s) for s in p["steps"]],
+                "found_items": p["found_items"],
+                "measured": p["measured"],
+                "total_to_measure": p["total_to_measure"],
+                "found_bytes": p["found_bytes"],
+            }
+
+    def _do_scan(self, flight=None) -> dict:
         t0 = time.time()
         with self._lock:
             cfg, gen = self.cfg, self._settings_gen
+
+        def on_progress(ev: dict):
+            if flight is None:
+                return
+            phase = ev.get("phase")
+            event = ev.get("event")
+            with self._lock:
+                p = flight["progress"]
+                if phase:
+                    p["phase"] = phase
+                for step in p["steps"]:
+                    if step["id"] == phase:
+                        if event == "start":
+                            step["status"] = "active"
+                        elif event == "done":
+                            step["status"] = "done"
+                            if "count" in ev:
+                                step["count"] = ev["count"]
+                        elif event == "progress":
+                            step["status"] = "active"
+                for k in ("found_items", "total_to_measure"):
+                    if k in ev:
+                        p[k] = ev[k]
+                for k in ("measured", "found_bytes"):
+                    if k in ev:
+                        p[k] = max(p[k], ev[k])
+
         with ThreadPoolExecutor(max_workers=1) as ex:
             extras_f = ex.submit(report.measure_extras, cfg, self.measure)
-            res = core.scan(cfg, self.sim, xcode_check=self.xcode_check, env=self.env)
+            res = core.scan(cfg, self.sim, xcode_check=self.xcode_check, env=self.env,
+                            on_progress=on_progress)
             extras = extras_f.result()
         scan_id = secrets.token_hex(8)
         payload = report.scan_payload(res, cfg, scan_id, round(time.time() - t0, 1), extras)
@@ -445,6 +510,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, app.get_scan())
                 except Exception as e:
                     return self._send(500, {"error": f"scan failed: {e}"})
+            if path == "/api/scan/status":
+                return self._send(200, app.scan_status())
             if path == "/api/settings":
                 return self._send(200, app.settings())
             if path.startswith("/api/job/"):

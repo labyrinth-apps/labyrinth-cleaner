@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -1751,12 +1752,27 @@ class ScanResult:
 
 TIER_ORDER = {SAFE: 0, OPTIN: 1, CAUTION: 2, REVIEW: 3, PROTECTED: 4}
 
+SCAN_PHASES = (
+    ("projects", "Projects & build folders"),
+    ("xcode", "Xcode & developer caches"),
+    ("android", "Android & emulators"),
+    ("simulators", "iOS simulators"),
+    ("caches", "Caches, browsers & AI models"),
+    ("apps", "Apps, Docker & Homebrew"),
+    ("measure", "Measuring sizes"),
+)
+
 
 def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
          xcode_check: Optional[Callable[[], bool]] = None,
          measure: bool = True, now: Optional[float] = None,
-         env: Optional[Env] = None) -> ScanResult:
+         env: Optional[Env] = None,
+         on_progress: Optional[Callable[[dict], None]] = None) -> ScanResult:
     """`xcode_check`, when given, wins over `env.xcode_running`."""
+    def emit(phase: str, event: str, **extra):
+        if on_progress is not None:
+            on_progress({"phase": phase, "event": event, **extra})
+
     sim, env = resolve_providers(cfg, sim, env)
     xr = (xcode_check or env.xcode_running)()
     items, project_warnings = [], []
@@ -1769,21 +1785,39 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
         mf.visit(root, dirpath, dirnames, filenames)    # first: it may prune dirnames
         pf.visit(root, dirpath, dirnames, filenames)
 
+    emit("projects", "start", found_items=0)
+    n0 = len(items)
     items += scan_projects(cfg, project_warnings, visit=visit)
+    emit("projects", "done", count=len(items) - n0, found_items=len(items))
+
+    emit("xcode", "start", found_items=len(items))
+    n0 = len(items)
     items += scan_fixed(cfg, xr)
     items += scan_gradle_versions(cfg)
     items += scan_gradle_extras(cfg)
     items += scan_device_support(cfg)
+    items += scan_archives(cfg)
+    emit("xcode", "done", count=len(items) - n0, found_items=len(items))
+
+    emit("android", "start", found_items=len(items))
+    n0 = len(items)
     items += scan_android(cfg)
     items += _devtools().scan_avds(cfg, env, sizes=measure)
     items += _devtools().scan_ndk(cfg, env, pf)
     items += _devtools().scan_dart(cfg, env, pf)
     items += _devtools().scan_argos(cfg)
+    emit("android", "done", count=len(items) - n0, found_items=len(items))
+
+    emit("simulators", "start", found_items=len(items))
+    n0 = len(items)
     rt_items, warnings = scan_runtimes(cfg, sim)
     warnings = project_warnings + warnings
     items += rt_items
     items += scan_simulators(cfg, sim)
-    items += scan_archives(cfg)
+    emit("simulators", "done", count=len(items) - n0, found_items=len(items))
+
+    emit("caches", "start", found_items=len(items))
+    n0 = len(items)
     now = time.time() if now is None else now
     items += _devtools().scan_tmp(cfg, env, now, warnings=warnings)
     items += scan_downloads(cfg, env, now)
@@ -1792,19 +1826,36 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += _browsers().scan_browsers(cfg, env, warnings)
     items += g.scan_dot_cache(cfg, env, warnings)
     items += mf.items + _models().scan_cache_hub(cfg, env, mf.seen)
-    app_items, app_bytes = _apps().scan_apps(cfg, env, now, warnings)
-    items += app_items
     items += g.scan_logs(cfg, now)
     items += g.scan_trash(cfg)
     items += g.scan_backups(cfg)
+    emit("caches", "done", count=len(items) - n0, found_items=len(items))
+
+    emit("apps", "start", found_items=len(items))
+    n0 = len(items)
+    app_items, app_bytes = _apps().scan_apps(cfg, env, now, warnings)
+    items += app_items
     items += g.scan_docker(cfg, env)
     brew_items, brew_bytes = _brew().scan_brew(cfg, env, warnings)
     items += brew_items
     items += _tools().scan_tools(cfg, env)
     items += scan_info(cfg)
+    emit("apps", "done", count=len(items) - n0, found_items=len(items))
 
     if measure:
+        total_items = len(items)
+        mlock = threading.Lock()
+        measured = 0
+        covered = covered_keys([it for it in items if it.offerable])
+        found_bytes = sum(it.size or 0 for it in items
+                          if it.offerable and it.size
+                          and not it.meta.get("upper_bound") and it.key not in covered)
+        emit("measure", "start", measured=0, total_to_measure=total_items,
+             found_bytes=found_bytes, found_items=total_items)
+
         def size_of(it: Item):
+            nonlocal measured, found_bytes
+            had_size = it.size is not None
             if (it.kind in ("path", "info", "simdevice", "trash", "tool") and it.path and it.size is None
                     and not it.key.startswith(("app:", "brew:"))
                     and os.path.isdir(it.path)):
@@ -1815,8 +1866,24 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
                 it.size = sum(du_bytes(p) or 0 for p in it.meta.get("paths", []) if os.path.isdir(p))
             elif it.kind == "paths" and it.size is None:
                 it.size = sum(du_bytes(p) or 0 for p in (it.argv or [])[3:] if os.path.isdir(p))
+            if on_progress is not None:
+                added = ((it.size or 0)
+                         if (not had_size and it.offerable
+                             and not it.meta.get("upper_bound") and it.key not in covered)
+                         else 0)
+                with mlock:
+                    measured += 1
+                    found_bytes += added
+                    emit("measure", "progress", measured=measured, total_to_measure=total_items,
+                         found_bytes=found_bytes, found_items=total_items)
+
         with ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(size_of, items))
+        emit("measure", "done", measured=total_items, total_to_measure=total_items,
+             found_bytes=found_bytes, found_items=total_items)
+    else:
+        emit("measure", "done", measured=0, total_to_measure=0,
+             found_bytes=0, found_items=len(items))
 
     # Assign every offerable path item through the gate now, so the table
     # never shows something the executor would refuse.

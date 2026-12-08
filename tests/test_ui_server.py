@@ -186,6 +186,83 @@ class ApiTests(ServerTestCase):
             self.assertIn(key, p)
         self.assertIn("safe:Documents/Projects/flutter_app", {r["id"] for r in p["rows"]})
 
+    def test_scan_status_idle_and_in_flight(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_scan(*a, **kw):
+            cb = kw.get("on_progress")
+            if cb:
+                cb({"phase": "projects", "event": "done", "count": 4, "found_items": 4})
+                cb({"phase": "measure", "event": "progress", "measured": 2, "total_to_measure": 4,
+                    "found_bytes": 1_500_000_000, "found_items": 4})
+            started.set()
+            release.wait(10)
+            return real_scan(*a, **kw)
+
+        real_scan = core.scan
+        self.start()
+        self.assertEqual(self.req("GET", "/api/scan/status", token=False)[0], 403)
+        status, data, _ = self.req("GET", "/api/scan/status")
+        self.assertEqual((status, data), (200, {"running": False}))
+        with mock.patch.object(core, "scan", side_effect=slow_scan):
+            errs = []
+            def run_scan():
+                try:
+                    self.scan()
+                except BaseException as e:
+                    errs.append(e)
+            t = threading.Thread(target=run_scan)
+            t.start()
+            try:
+                self.assertTrue(started.wait(5))
+                status, st, _ = self.req("GET", "/api/scan/status")
+                self.assertEqual(status, 200)
+                self.assertTrue(st["running"])
+                self.assertEqual(st["phase"], "measure")
+                self.assertEqual(st["found_items"], 4)
+                self.assertEqual(st["measured"], 2)
+                self.assertEqual(st["total_to_measure"], 4)
+                self.assertEqual(st["found_bytes"], 1_500_000_000)
+                by_id = {s["id"]: s for s in st["steps"]}
+                self.assertEqual(by_id["projects"]["status"], "done")
+                self.assertEqual(by_id["projects"]["count"], 4)
+                self.assertEqual(by_id["measure"]["status"], "active")
+            finally:
+                release.set()
+                t.join(10)
+            self.assertEqual(errs, [])
+        self.assertEqual(self.req("GET", "/api/scan/status")[1], {"running": False})
+
+    def test_scan_status_clears_after_error(self):
+        self.start()
+        with mock.patch.object(core, "scan", side_effect=RuntimeError("boom")):
+            status, data, _ = self.req("GET", "/api/scan")
+            self.assertEqual(status, 500)
+            self.assertIn("boom", data["error"])
+        self.assertEqual(self.req("GET", "/api/scan/status"), (200, {"running": False}, mock.ANY))
+
+    def test_core_scan_on_progress_monotonic_and_matches_reclaimable(self):
+        events = []
+        res = core.scan(cfg_for(self.home), fixture_sim(), xcode_check=lambda: False,
+                        on_progress=events.append)
+        done_phases = [e["phase"] for e in events if e["event"] == "done"]
+        self.assertEqual(done_phases, [sid for sid, _ in core.SCAN_PHASES])
+        m_events = [e for e in events if e["phase"] == "measure" and e["event"] == "progress"]
+        self.assertEqual(len(m_events), len(res.items))
+        measured_seq = [e["measured"] for e in m_events]
+        bytes_seq = [e["found_bytes"] for e in m_events]
+        self.assertEqual(measured_seq, list(range(1, len(res.items) + 1)))
+        self.assertEqual(bytes_seq, sorted(bytes_seq))
+        final_measure = [e for e in events if e["phase"] == "measure" and e["event"] == "done"][-1]
+        self.assertEqual(final_measure["found_bytes"], res.reclaimable())
+        # measure=False still completes the measure phase cleanly
+        no_measure_events = []
+        core.scan(cfg_for(self.home), fixture_sim(), xcode_check=lambda: False,
+                  measure=False, on_progress=no_measure_events.append)
+        self.assertEqual([e["phase"] for e in no_measure_events if e["event"] == "done"],
+                         [sid for sid, _ in core.SCAN_PHASES])
+
     def test_clean_stale_scan_id_409(self):
         self.start()
         first = self.scan()
@@ -1077,7 +1154,8 @@ class PageTests(unittest.TestCase):
 
     def test_page_has_required_hooks(self):
         html = self.html()
-        for needle in ('id="app"', "X-Devclean-Token", "/api/scan", "/api/clean", "/api/job/",
+        for needle in ('id="app"', "X-Devclean-Token", "/api/scan", "/api/scan/status", "/api/clean", "/api/job/",
+                       'id="scanSvg"', 'id="scanSteps"', 'id="logoLamp"',
                        "sessionStorage", "replaceState", "Nothing goes to the Trash",
                        "Select stale", "Review &amp; clean", "Menu bar turns amber below 30 GB",
                        "The scan is out of date", "small item",
