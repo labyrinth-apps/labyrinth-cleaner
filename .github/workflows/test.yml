@@ -1,0 +1,30 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Branch protection on main requires this job by name. A skipped job counts as passed,
+  # so don't put it behind a condition.
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"   # the version embedded in the app
+      - name: Node is available (the page's script tests skip without it)
+        run: node --version
+      - name: Python tests
+        run: python3 -m unittest discover -s tests
+      - name: Swift tests
+        if: ${{ !cancelled() }}
+        run: swift test --package-path app
