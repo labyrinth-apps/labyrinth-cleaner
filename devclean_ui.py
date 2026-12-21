@@ -27,6 +27,7 @@ import os
 import secrets
 import shutil
 import signal
+import socketserver
 import subprocess
 import sys
 import threading
@@ -49,6 +50,14 @@ CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline
 
 def url_file(cfg: core.Config) -> str:
     return cfg.p(".cache/devclean/ui.url")
+
+
+class _LocalHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        """Bind without HTTPServer's reverse DNS lookup of 127.0.0.1: nothing uses the name, and
+        with slow or broken DNS it holds the start back for up to 30 seconds."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class UIServer:
@@ -77,7 +86,7 @@ class UIServer:
         # What this server was started with; a second `devclean ui` reuses it only on a match.
         self.options = dict(options or {}, fixture=fixture)
         self.token = secrets.token_urlsafe(32)
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        self.httpd = _LocalHTTPServer(("127.0.0.1", port), Handler)
         self.httpd.daemon_threads = True
         self.httpd.app = self
         self.port = self.httpd.server_address[1]
