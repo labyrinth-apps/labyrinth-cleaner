@@ -767,6 +767,14 @@ class LifecycleTests(ServerTestCase):
         self.assertIn("different options", out.getvalue())
         t1.join(10)
 
+    def test_start_makes_no_dns_lookup(self):
+        """http.server looks up the name of 127.0.0.1 when it binds; with slow or broken DNS
+        that held every start back for up to 30 seconds."""
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("DNS lookup at start")):
+            self.start()
+        status, _, _ = self.req("GET", "/api/ping")
+        self.assertEqual(status, 200)
+
     def test_ping_reports_options(self):
         srv = self.start()
         status, data, _ = self.req("GET", "/api/ping")
