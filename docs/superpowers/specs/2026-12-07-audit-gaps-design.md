@@ -101,7 +101,7 @@ Costs: Pods: "needs `pod install` again". venv: "needs its packages installed ag
 - The disk map's Caches segment already adds the `gradle_modules` measurement. Once `modules-2` is a row it must not be counted twice.
 - Cost and restore text is chosen by row key, not by category. The argos models row (category "AI models") must not pick up the Hugging Face text.
 - README: the new areas, tiers, and the changed protection rules (the emulator exception and the temp root).
-- VERSION 0.6.0.
+- VERSION 0.6.1.
 
 ## Non-goals
 

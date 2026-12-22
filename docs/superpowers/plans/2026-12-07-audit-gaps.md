@@ -383,7 +383,7 @@
   - `argos-models` → `"models"` through the category.
 - Modify: `ui/index.html`: `ICON` gets `Temp: "Tm", CocoaPods: "Po", Python: "Py"`. The project-folders copy mentions Pods and virtual environments.
 - Modify: `README.md`: the new areas and tiers; the protection rules (the `.android/avd` exception and its names; the temp root as the only target outside home, with its rules); the Docker build cache prune `-a`.
-- Modify: `VERSION`: `0.6.0`
+- Modify: `VERSION`: `0.6.1`
 - Test: `tests/test_report.py`
 
 - [ ] **Step 1: Write the failing tests.**
@@ -392,4 +392,4 @@
 - [ ] **Step 2: Run them and see them fail.**
 - [ ] **Step 3: Implement.** Also check the page once in a browser against a fixture server on a temp home: the rows render with icons and the totals are right. Use browser-tool screenshots only, and never press Delete.
 - [ ] **Step 4: Run** the full suite. All green.
-- [ ] **Step 5: Commit** `Disk map, page icons, README and version 0.6.0 for the audit gaps`.
+- [ ] **Step 5: Commit** `Disk map, page icons, README and version 0.6.1 for the audit gaps`.
