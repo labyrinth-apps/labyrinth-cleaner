@@ -12,7 +12,9 @@ jobs:
   # Branch protection on main requires this job by name. A skipped job counts as passed,
   # so don't put it behind a condition.
   test:
-    runs-on: macos-latest
+    # Intel on purpose: GitHub's Apple Silicon Macs (macos-latest) are often short, and a job
+    # that gets no machine within 15 minutes counts as failed.
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
