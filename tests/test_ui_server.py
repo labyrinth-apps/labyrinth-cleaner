@@ -703,11 +703,16 @@ class LifecycleTests(ServerTestCase):
         srv = ui.UIServer(cfg_for(self.home), fixture_sim(), fixture=True,
                           xcode_check=lambda: False, idle_timeout=0.3, runner=blocking)
         self.srv = srv
+        # Hold the idle clock until the job runs: on a slow machine the scan alone takes longer
+        # than idle_timeout, and the server would be gone before the clean request.
+        srv.touch = lambda: None
+        srv.last_request = time.time() + 3600
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         p = self.scan()
         status, data = self.clean(p["scan_id"], ["homebrew-cache"])
         self.assertEqual(status, 200)
+        srv.last_request = time.time()
         time.sleep(1.2)
         self.assertTrue(t.is_alive())
         blocking.release.set()
