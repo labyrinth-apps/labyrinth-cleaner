@@ -842,39 +842,43 @@ def main(argv=None) -> int:
         return _run_app(cfg, sim, fixture, args, options, docker, brew, track_scans)
 
     uf = url_file(cfg)
-    lock = _startup_lock(uf)
+    srv = None
+    # From just before the URL file exists until it is gone again, SIGTERM (`kill`, launchd) is
+    # a normal stop, like Ctrl-C: whoever reads the file can send one right away.
     try:
-        existing = _live_server(uf)
-        if existing:
-            url, running = existing
-            if running != options:
-                # Never hand a fixture-mode request a real server (or the other way round).
-                print(f"devclean ui: a devclean UI with different options is running at {url}\n"
-                      "Stop it first (Ctrl-C in its terminal), or use that page.", file=sys.stderr)
-                return 1
-            print(f"devclean UI already running: {url}", flush=True)
-            if not args.no_open:
-                subprocess.run(["open", url], check=False)
-            return 0
-        srv = UIServer(cfg, sim, fixture=fixture,
-                       xcode_check=(lambda: False) if args.home else core.xcode_running,
-                       idle_timeout=args.idle_timeout, options=options,
-                       fixed_roots=bool(args.projects), docker=docker, brew=brew,
-                       track_scans=track_scans)
-        _write_private(uf, srv.url)
-    finally:
-        os.close(lock)   # releases the flock
-    print(f"devclean UI: {srv.url}  (Ctrl-C to stop)", flush=True)
-    if fixture:
-        print("fixture mode: xcrun deletes are disabled", flush=True)
-    if not args.no_open:
-        subprocess.run(["open", srv.url], check=False)
-    if threading.current_thread() is threading.main_thread():
-        # `kill` and launchd stop with SIGTERM: clean up the URL file like Ctrl-C does.
-        signal.signal(signal.SIGTERM, _raise_interrupt)
-    try:
+        lock = _startup_lock(uf)
+        try:
+            existing = _live_server(uf)
+            if existing:
+                url, running = existing
+                if running != options:
+                    # Never hand a fixture-mode request a real server (or the other way round).
+                    print(f"devclean ui: a devclean UI with different options is running at {url}\n"
+                          "Stop it first (Ctrl-C in its terminal), or use that page.", file=sys.stderr)
+                    return 1
+                print(f"devclean UI already running: {url}", flush=True)
+                if not args.no_open:
+                    subprocess.run(["open", url], check=False)
+                return 0
+            srv = UIServer(cfg, sim, fixture=fixture,
+                           xcode_check=(lambda: False) if args.home else core.xcode_running,
+                           idle_timeout=args.idle_timeout, options=options,
+                           fixed_roots=bool(args.projects), docker=docker, brew=brew,
+                           track_scans=track_scans)
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGTERM, _raise_interrupt)
+            _write_private(uf, srv.url)
+        finally:
+            os.close(lock)   # releases the flock
+        print(f"devclean UI: {srv.url}  (Ctrl-C to stop)", flush=True)
+        if fixture:
+            print("fixture mode: xcrun deletes are disabled", flush=True)
+        if not args.no_open:
+            subprocess.run(["open", srv.url], check=False)
         srv.serve_forever()
     except KeyboardInterrupt:
+        if srv is None:
+            raise
         _begin_shutdown()
         if srv._job_running:
             print("\nFinishing the current deletion, then stopping "
@@ -884,14 +888,15 @@ def main(argv=None) -> int:
             except KeyboardInterrupt:
                 pass
     finally:
-        srv.shutdown()
-        try:
-            with open(uf) as f:
-                mine = f.read().strip() == srv.url
-            if mine:
-                os.remove(uf)
-        except OSError:
-            pass
+        if srv is not None:
+            srv.shutdown()
+            try:
+                with open(uf) as f:
+                    mine = f.read().strip() == srv.url
+                if mine:
+                    os.remove(uf)
+            except OSError:
+                pass
     return 0
 
 

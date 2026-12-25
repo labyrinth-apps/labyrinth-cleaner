@@ -84,7 +84,7 @@ Opened by a **History** button in the header, next to "Scan again", and by "See 
 ## Constraints
 
 - **Location:** `~/Library/Application Support/Labyrinth Cleaner/History/`, folder mode 0700, files 0600, always under the run's own `home`.
-- **`--simctl-fixture` without `--home`** uses fake simulator data but still deletes ordinary folders in the real home. So its cleans are recorded like any other, while its scans are neither saved nor compared.
+- **`--simctl-fixture` without `--home`** uses fake simulator data on the real home. Its scans are neither saved nor compared. *(Until 0.7.0 it could still delete ordinary folders there; since then every delete in that mode is refused, and the refusals are recorded.)*
 - **Kept for:** clean records, until cleared. Snapshots, 90 days with items; after that only the disk and segment totals, for 2 years.
 - **The app and the command line can write at once,** so writes take a file lock. A broken or half-written line is skipped, and the rest is still read.
 - **API:** history is served behind the same token, Host and Origin checks as everything else. The page renders names and paths as text only.

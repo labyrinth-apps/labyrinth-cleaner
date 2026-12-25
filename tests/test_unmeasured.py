@@ -143,5 +143,26 @@ class UnmeasuredTests(unittest.TestCase):
         self.assertEqual(self.unmeasured(), set())
 
 
+    def test_one_unreadable_folder_does_not_fail_the_scan(self):
+        sdk = os.path.relpath(self.cfg.android_sdk, self.home)
+        for rel, want in ((".gradle/caches", {"gradle:", "gradle-modules"}),
+                          (".gradle/wrapper/dists", {"gradlewrap:"}),
+                          (".gradle/jdks", {"gradlejdk:", "gradle-jdk-archives"}),
+                          ("Library/Developer/Xcode/iOS DeviceSupport", {"devsupport:"}),
+                          (sdk + "/system-images", {"android:"}),
+                          (sdk + "/system-images/android-36", set()),
+                          (sdk + "/system-images/android-36/google_apis", set()),
+                          (sdk + "/ndk", {"ndk:"}),
+                          ("fvm/versions", {"fvm:"})):
+            with self.subTest(rel):
+                path = self.deny(rel)
+                try:
+                    res = self.scan()
+                finally:
+                    os.chmod(path, 0o700)
+                self.assertLessEqual(want, set(res.unmeasured))
+                self.assertIn("derived-data", {i.key for i in res.items})
+
+
 if __name__ == "__main__":
     unittest.main()
