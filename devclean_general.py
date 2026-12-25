@@ -271,8 +271,9 @@ UNKNOWN_TOOL_CACHE_WARNING = "A tool may use this cache."
 UNKNOWN_TOOL_CACHE_COST = ("NO COST", "Depends on the tool that made it.")
 # hub is not here: each of its entries is its own row (devclean_models), never hub whole.
 HF_DOWNLOAD_DIRS = ("datasets", "xet")
-# uv belongs to its own item (a tool command), devclean is this app's own folder.
-DOT_CACHE_SKIP = frozenset({"devclean", "uv"})   # compared casefolded
+# uv belongs to its own item (a tool command), devclean is this app's own folder. Older LM
+# Studio versions keep models and chats in lm-studio: never deleted as a cache.
+DOT_CACHE_SKIP = frozenset({"devclean", "uv", "lm-studio"})   # compared casefolded
 # name -> (label, tier, cost tag or None for "<size> DL", cost text)
 DOT_CACHE_KNOWN = {
     "puppeteer": ("Puppeteer browsers", SAFE, "~1 MIN",
