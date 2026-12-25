@@ -288,7 +288,8 @@ def _developer_dir(env: "core.Env") -> Optional[str]:
 
 
 def scan_apps(cfg: "core.Config", env: "core.Env", now: float,
-              warnings: Optional[list] = None, sizes: bool = True) -> tuple:
+              warnings: Optional[list] = None, sizes: bool = True,
+              unmeasured: Optional[set] = None) -> tuple:
     """(items, total bytes of every app found). Duplicates (same bundle ID) keep one copy and
     offer the rest; single apps are offered when not opened for APP_UNUSED_DAYS. Everything
     offered is REVIEW, never preselected. Fails closed when running apps can't be listed.
@@ -304,6 +305,8 @@ def scan_apps(cfg: "core.Config", env: "core.Env", now: float,
     except Exception:
         if warnings is not None:
             warnings.append(RUNNING_APPS_WARNING)
+        if unmeasured is not None:
+            unmeasured.add("Applications")
         return [], total
     silicon = env.apple_silicon()
     uid = env.user_uid()

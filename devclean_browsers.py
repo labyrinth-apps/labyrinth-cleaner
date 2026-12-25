@@ -145,7 +145,7 @@ def _browser_of(key: str):
 # ---------------------------------------------------------------- scan
 
 def scan_browsers(cfg: core.Config, env: core.Env, warnings: Optional[list] = None,
-                  only: Optional[str] = None) -> list:
+                  only: Optional[str] = None, unmeasured: Optional[set] = None) -> list:
     """AI model rows and one page-cache row per installed Chromium browser whose data folder
     exists. A browser whose app isn't installed is skipped without reading its folder: macOS
     would block the read and offer no switch to allow it.
@@ -171,6 +171,8 @@ def scan_browsers(cfg: core.Config, env: core.Env, warnings: Optional[list] = No
     except Exception:
         if warnings is not None:
             warnings.append(BROWSERS_UNLISTED_WARNING)
+        if unmeasured is not None:
+            unmeasured.add(CATEGORY)
         return []
     items = []
     for name, bid, rel, own in present:
@@ -180,6 +182,8 @@ def scan_browsers(cfg: core.Config, env: core.Env, warnings: Optional[list] = No
         try:
             os.listdir(data)
         except PermissionError:
+            if unmeasured is not None:
+                unmeasured.add(f"browser:{bid}:")
             note = LOCKED_NOTE.format(name=name, app=installed[bid.casefold()])
             items.append(Item(key=f"browser:{bid}:locked", category=CATEGORY, label=name,
                               tier=PROTECTED, kind="info", note=note))
