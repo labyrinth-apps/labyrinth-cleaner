@@ -15,6 +15,8 @@ python3 scripts/demo_home.py DIR
 
 `DIR` is a new folder in your scratch space. It prints `HOME_DIR`, used below. If the change needs something the fake home lacks, add it to that folder by hand.
 
+For history or the "what grew" card, add `--history`: the home gets older scans, a finished and an interrupted clean, and its project folder saved in the settings. Then run the page **without** `--projects`, which turns comparing off.
+
 ## 2. Run the part that changed
 
 **The page.** Keep it running in the background and open the URL it prints:
