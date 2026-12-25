@@ -561,6 +561,17 @@ class DotCacheTests(GeneralBase):
     def dc(self):
         return os.path.join(self.home, ".cache")
 
+    def test_lm_studio_folder_is_never_a_cache(self):
+        """Older LM Studio versions keep their models in ~/.cache/lm-studio."""
+        for name in ("lm-studio", "LM-Studio"):
+            path = os.path.join(self.dc(), name)
+            write(os.path.join(path, "models", "a", "b", "m.gguf"), "x" * 4096)
+            self.assertEqual([k for k in self.by_key(self.scan()) if k.startswith("dotcache:")], [])
+            for p in (path, os.path.join(path, "models"), os.path.join(path, "models", "a", "b")):
+                with self.assertRaises(core.UnsafeTarget):
+                    core.validate_path(p, self.cfg)
+            shutil.rmtree(path)
+
     def test_dot_cache_rows(self):
         dc = self.dc()
         for n in ("puppeteer", "torch", "mystery", "devclean", "uv"):

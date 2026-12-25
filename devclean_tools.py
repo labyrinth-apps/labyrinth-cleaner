@@ -14,6 +14,8 @@ TOOLS = {
 SEARCH_DIRS = {
     "uv": ["/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/.cargo/bin", "~/.volta/bin"],
     "pnpm": ["/opt/homebrew/bin", "/usr/local/bin", "~/.local/bin", "~/Library/pnpm", "~/.volta/bin"],
+    # Used by devclean_pkgcaches.
+    "go": ["/opt/homebrew/bin", "/usr/local/go/bin", "/usr/local/bin", "~/.local/bin"],
     # Only read to find a Flutter SDK's folder (the NDK it picks); never run.
     "flutter": ["/opt/homebrew/bin", "/usr/local/bin", "~/fvm/default/bin", "~/flutter/bin",
                 "~/development/flutter/bin"],

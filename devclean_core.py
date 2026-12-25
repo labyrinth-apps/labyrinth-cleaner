@@ -556,6 +556,18 @@ def _tools():
     return devclean_tools
 
 
+def _modelapps():
+    """devclean_modelapps, imported on first use (it imports this module)."""
+    import devclean_modelapps
+    return devclean_modelapps
+
+
+def _pkgcaches():
+    """devclean_pkgcaches, imported on first use (it imports this module)."""
+    import devclean_pkgcaches
+    return devclean_pkgcaches
+
+
 def _brew():
     """devclean_brew, imported on first use (it imports this module)."""
     import devclean_brew
@@ -592,6 +604,14 @@ def _real_running_apps() -> list:
 
 def _real_app_metadata(paths: list) -> dict:
     return _apps().mdls_metadata(paths)
+
+
+def _real_process_paths() -> list:
+    r = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True, timeout=10)
+    paths = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    if r.returncode != 0 or not paths:
+        raise OSError(f"ps exit {r.returncode}")
+    return paths
 
 
 def _real_running_app_paths() -> set:
@@ -647,12 +667,18 @@ class Env:
     find_tool: Callable[[str], Optional[str]] = lambda name: None
     # Runs a tool's own clean command (never the general runner); None = no tools can run.
     tool_runner: Optional[Callable] = None
+    # This Mac's Ollama (devclean_modelapps.OllamaClient); None = never contacted.
+    ollama: Optional[Any] = None
+    # The conda installation folders on this Mac.
+    find_conda: Callable[[], list] = lambda: []
     # path -> {"last_used": float|None, "size": int|None, "archs": list|None}; missing = unknown.
     app_metadata: Callable[[list], dict] = lambda paths: {}
     apple_silicon: Callable[[], bool] = lambda: False
     user_uid: Callable[[], int] = os.getuid
     # Outermost .app paths of running processes; raises when they can't be listed.
     running_app_paths: Callable[[], set] = lambda: set()
+    # The program paths of the running processes; raises when they can't be listed.
+    process_paths: Callable[[], list] = lambda: []
     # `xcode-select -p`, or None when unknown.
     active_developer_dir: Callable[[], Optional[str]] = lambda: None
     # Names of the running Android emulators; raises when they can't be listed.
@@ -668,7 +694,9 @@ class Env:
                    active_developer_dir=_real_active_developer_dir,
                    running_avds=_real_running_avds,
                    docker=subprocess.run if shutil.which("docker") else None,
-                   find_tool=lambda n: _tools().find_tool(n, home), tool_runner=subprocess.run)
+                   find_tool=lambda n: _tools().find_tool(n, home), tool_runner=subprocess.run,
+                   find_conda=lambda: _pkgcaches().find_conda(home),
+                   ollama=_modelapps().OllamaClient(), process_paths=_real_process_paths)
 
     @classmethod
     def fake(cls, **overrides) -> "Env":
@@ -679,7 +707,8 @@ def fixture_env(cfg: Config, xcode_running: Callable[[], bool], fixture: bool) -
     """The env a CLI/UI run uses. Fixture mode never gets a docker runner, even when the
     config points at the real home (--simctl-fixture without --home)."""
     env = dataclasses.replace(default_env(cfg), xcode_running=xcode_running)
-    return dataclasses.replace(env, docker=None, brew=None, tool_runner=None) if fixture else env
+    return dataclasses.replace(env, docker=None, brew=None, tool_runner=None,
+                               ollama=None) if fixture else env
 
 
 def default_env(cfg: Config) -> Env:
@@ -1492,6 +1521,9 @@ def cost_for(it: Item) -> tuple:
         return "", it.note
     if it.key in FIXED_COSTS:
         return FIXED_COSTS[it.key]
+    for m in (_pkgcaches(), _modelapps()):
+        if m.owns(it):
+            return m.cost(it)
     # Chosen by key before any category branch: devtools' "Android" rows aren't system images.
     if _devtools().owns(it):
         return _devtools().cost(it)
@@ -1541,6 +1573,8 @@ def cost_for(it: Item) -> tuple:
         return _browsers().cost(it)
     if it.key.startswith("appcache:"):
         g = _general()
+        if it.meta.get("app_cost"):
+            return it.meta["app_cost"]
         return ("SLOWER", g.BROWSER_CACHE_COST) if it.meta.get("browser") else ("NO COST", g.CACHE_COST)
     if it.key.startswith("log:"):
         return "NO COST", _general().LOG_COST
@@ -1584,6 +1618,10 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         deletes = tilde(it.path, home) if it.kind in ("path", "trash", "finder-trash") else (it.command or "")
     if _devtools().owns(it):
         restore = _devtools().restore(it)
+    elif _pkgcaches().owns(it):
+        restore = _pkgcaches().restore(it)
+    elif _modelapps().owns(it):
+        restore = _modelapps().restore(it)
     elif it.kind in ("trash", "finder-trash"):
         restore = (DOWNLOAD_RESTORE if it.key.startswith(("download:", "app:", "modelfile:"))
                    else TRASH_RESTORE)
@@ -1754,6 +1792,7 @@ class ScanResult:
     xcode_running: bool
     app_bytes: int = 0
     homebrew_bytes: int = 0
+    ollama_bytes: int = 0                # its whole store: rows leave out what models share
     # What this scan couldn't measure: item categories, item keys, or key prefixes ending in
     # ":". Their missing or zero sizes say nothing (devclean_growth never compares them).
     unmeasured: frozenset = frozenset()
@@ -1807,6 +1846,12 @@ def _unreadable_parents(cfg: Config) -> set:
         (cfg.gradle_caches, ("gradle:", "gradle-modules")),
         (cfg.p(".gradle/wrapper/dists"), ("gradlewrap:",)),
         (cfg.p(".gradle/jdks"), ("gradlejdk:", "gradle-jdk-archives")),
+        (cfg.p(".lmstudio/models"), ("lmstudio:",)),
+        (cfg.p(".ollama/models/blobs"), ("Ollama",)),
+        (cfg.p(".bun/install/cache"), ("bun-cache",)),
+        (cfg.p(".cargo/registry/cache"), ("cargo-cache",)),
+        (cfg.p(".yarn/berry/cache"), ("yarn-cache",)),
+        (cfg.p("go/pkg/mod"), ("gomod-cache",)),
         (cfg.p(".pub-cache"), ("pubcache",)),
         (cfg.p(".dartServer"), ("dartserver",)),
         (cfg.p("fvm/versions"), ("fvm:",)),
@@ -1846,6 +1891,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     sim, env = resolve_providers(cfg, sim, env)
     xr = (xcode_check or env.xcode_running)()
     items, project_warnings, unmeasured = [], [], set()
+    conda = _pkgcaches().start_conda(cfg, env) if measure else None    # slow: alongside the rest
     # Model findings ride on the project walk (no second walk); Hugging Face items carry
     # their size already, so size_of below skips them.
     mf = _models().Finder(cfg, env)
@@ -1898,6 +1944,9 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += _browsers().scan_browsers(cfg, env, warnings, unmeasured=unmeasured)
     items += g.scan_dot_cache(cfg, env, warnings)
     items += mf.items + _models().scan_cache_hub(cfg, env, mf.seen)
+    items += _modelapps().lmstudio_items(cfg, env)
+    ollama_items, ollama_bytes = _modelapps().ollama_items(cfg, env, unmeasured)
+    items += ollama_items
     items += g.scan_logs(cfg, now)
     items += g.scan_trash(cfg)
     items += g.scan_backups(cfg)
@@ -1911,6 +1960,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     brew_items, brew_bytes = _brew().scan_brew(cfg, env, warnings, unmeasured=unmeasured)
     items += brew_items
     items += _tools().scan_tools(cfg, env)
+    items += _pkgcaches().scan(cfg, env, conda, unmeasured)
     items += scan_info(cfg)
     emit("apps", "done", count=len(items) - n0, found_items=len(items))
 
@@ -1930,7 +1980,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
             had_size = it.size is not None
             if not had_size and not all(map(_listable, _sized_folders(it))):
                 unmeasured.add(it.key)      # du quietly reports 0 for a folder it can't read
-            if (it.kind in ("path", "info", "simdevice", "trash", "tool") and it.path and it.size is None
+            if (it.kind in ("path", "info", "simdevice", "trash", "tool", "pkgtool") and it.path and it.size is None
                     and not it.key.startswith(("app:", "brew:"))
                     and os.path.isdir(it.path)):
                 it.size = du_bytes(it.path)
@@ -1989,7 +2039,8 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     du = shutil.disk_usage(cfg.home)
     return ScanResult(items=items, warnings=warnings, free_bytes=free_space(cfg.home),
                       total_bytes=du.total, xcode_running=xr, app_bytes=app_bytes,
-                      homebrew_bytes=brew_bytes, unmeasured=frozenset(unmeasured))
+                      homebrew_bytes=brew_bytes, ollama_bytes=ollama_bytes,
+                      unmeasured=frozenset(unmeasured))
 
 
 # ---------------------------------------------------------------- safety gate
@@ -2109,6 +2160,9 @@ def validate_path(path: str, cfg: Config) -> str:
     # targets, after the ~/Documents refusal (an SDK linked into ~/Documents is refused).
     if _devtools().allowed_path(real, cfg):
         return real
+    # 4e4. The Bun, Cargo and Yarn download folders, exactly
+    if _pkgcaches().allowed_path(real, cfg):
+        return real
     # 4f. Chromium browsers: only the exact model and cache folder names, never through a
     # symlink, never in System Profile or Guest Profile. (Running browsers: validate_item's
     # rescan.)
@@ -2204,8 +2258,15 @@ RESCANNERS = {
     "browser:": lambda key, cfg, sim, env, now: _browsers().rescan(key, cfg, env),
     "hfmodel:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
     "modelfile:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
+    "ollama:": lambda key, cfg, sim, env, now: _modelapps().ollama_items(cfg, env)[0],
+    "lmstudio:": lambda key, cfg, sim, env, now: _modelapps().rescan_lmstudio(key, cfg, env),
     # A package's gate reads `info` only: a slow `cleanup -n` must not refuse every package.
     "tool:": lambda key, cfg, sim, env, now: _tools().scan_tools(cfg, env),
+    "bun-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
+    "cargo-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
+    "yarn-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
+    "gomod-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
+    "conda:": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
     "brew:pkg:": lambda key, cfg, sim, env, now: _brew().scan_brew(cfg, env, [], sizes=False,
                                                                    full=False)[0],
     "brew:": lambda key, cfg, sim, env, now: _brew().scan_brew(cfg, env, [], sizes=False)[0],
@@ -2247,6 +2308,7 @@ def validate_trash(it: Item, cfg: Config, env: Env, now: float,
     Downloads: a regular file (no symlink) inside ~/Downloads, at most two levels deep,
     with the inode, size and mtime the scan saw.
     Model files (`modelfile:` keys): see devclean_models.validate_file.
+    LM Studio models (`lmstudio:` keys): see devclean_modelapps.validate_lmstudio.
     Archives: a `.xcarchive` folder exactly at Archives/<date>/<name>.xcarchive.
     Applications (`app:` keys, kinds `trash` and `finder-trash`): see _validate_app.
     The rule itself was already re-applied by rescan_item with the fresh clock.
@@ -2282,6 +2344,9 @@ def validate_trash(it: Item, cfg: Config, env: Env, now: float,
         return
     if it.key.startswith("modelfile:"):
         _models().validate_file(it, cfg)
+        return
+    if it.key.startswith("lmstudio:"):
+        _modelapps().validate_lmstudio(it, cfg, env)
         return
     if it.key.startswith("archive:"):
         root = cfg.p("Library/Developer/Xcode/Archives")
@@ -2383,7 +2448,7 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # still there but no longer qualifies (shrunk, moved out of reach), and a ~/.cache
         # row no longer offered (an old Hugging Face selection whose only folder was hub).
         # And a temp folder that changed, or isn't the user's, since the scan.
-        if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:",
+        if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:", "lmstudio:",
                                "dotcache:", "avdsnap:", "avdwipe:", "tmp:"))
                 and it.path
                 and os.path.lexists(it.path)):
@@ -2435,6 +2500,12 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         return
     if it.kind == "tool":
         _tools().validate(it, fresh, env)
+        return
+    if it.kind == "pkgtool":
+        _pkgcaches().validate(it, cfg, env)
+        return
+    if it.kind == "ollama":
+        _modelapps().validate_ollama(it, fresh)
         return
     raise UnsafeTarget(f"unknown item kind {it.kind}")
 
@@ -2573,6 +2644,17 @@ def execute_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
             return False, f"REFUSED: fixture mode never runs {name}"
         if env.tool_runner is None:
             return False, f"REFUSED: {name} is not available"
+    if it.kind == "pkgtool":
+        # Go and conda likewise.
+        if runner is fixture_runner:
+            return False, "REFUSED: fixture mode never runs go or conda"
+        if env.tool_runner is None:
+            return False, f"REFUSED: {it.label} can't be cleaned here"
+    if it.kind == "ollama":
+        if runner is fixture_runner:
+            return False, "REFUSED: fixture mode never contacts Ollama"
+        if env.ollama is None:
+            return False, f"REFUSED: {_modelapps().OLLAMA_CLOSED}"
     if it.kind == "brew":
         # Homebrew only ever runs through env.brew (via run_item), never the general runner.
         if runner is fixture_runner:
@@ -2587,6 +2669,10 @@ def execute_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         return _brew().run_item(it, env)
     if it.kind == "tool":
         return _tools().run_item(it, env, cfg.home)
+    if it.kind == "pkgtool":
+        return _pkgcaches().run_item(it, cfg, env)
+    if it.kind == "ollama":
+        return _modelapps().run_ollama(it, cfg, env)
     if it.kind == "trash":
         argv = [helper, "--home", cfg.home, it.path]
     else:

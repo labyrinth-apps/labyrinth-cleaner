@@ -169,6 +169,13 @@ PUBLISHER_ALIASES = {
 }
 
 
+# Tools that keep a cache here: folder (lowercase) -> (label, cost).
+TOOL_CACHES = {
+    "go-build": ("Go build cache", ("~2 MIN", "The next Go build takes longer.")),
+    "yarn": ("Yarn 1 cache", ("NO COST", "The next install is a little slower.")),
+}
+
+
 def _owner(name: str, apps: list):
     """The running (bundle_id, app name) that owns cache folder `name`, or None.
 
@@ -252,6 +259,10 @@ def scan_app_caches(cfg: core.Config, env: core.Env, warnings: Optional[list] = 
         if owner:
             items.append(Item(label=owner[1], tier=PROTECTED, kind="info",
                               note=f"Quit {owner[1]} first", **base))
+        elif name.casefold() in TOOL_CACHES:
+            label, cost = TOOL_CACHES[name.casefold()]
+            base["meta"]["app_cost"] = cost
+            items.append(Item(label=label, tier=SAFE, kind="path", **base))
         elif signin_like(name):
             # Looks like sign-in storage: never no-cost, with its own warning.
             items.append(Item(label=name, tier=CAUTION, kind="path",
@@ -271,8 +282,9 @@ UNKNOWN_TOOL_CACHE_WARNING = "A tool may use this cache."
 UNKNOWN_TOOL_CACHE_COST = ("NO COST", "Depends on the tool that made it.")
 # hub is not here: each of its entries is its own row (devclean_models), never hub whole.
 HF_DOWNLOAD_DIRS = ("datasets", "xet")
-# uv belongs to its own item (a tool command), devclean is this app's own folder.
-DOT_CACHE_SKIP = frozenset({"devclean", "uv"})   # compared casefolded
+# uv belongs to its own item (a tool command), devclean is this app's own folder. Older LM
+# Studio versions keep models and chats in lm-studio: never deleted as a cache.
+DOT_CACHE_SKIP = frozenset({"devclean", "uv", "lm-studio"})   # compared casefolded
 # name -> (label, tier, cost tag or None for "<size> DL", cost text)
 DOT_CACHE_KNOWN = {
     "puppeteer": ("Puppeteer browsers", SAFE, "~1 MIN",

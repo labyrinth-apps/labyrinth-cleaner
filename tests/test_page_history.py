@@ -113,6 +113,24 @@ class GrowthCardTests(PageCase):
         self.assertEqual(got["segment"], [["b"], "all", "apps"])
         self.assertEqual(got["can"], [True, False, True, False])
 
+    def test_a_row_that_shares_a_lot_is_not_folded(self):
+        got = self.run_js("""
+          S.data = base({ small_bytes: 2e7, rows: [row("a", { size: 10 }), row("b", { size: 10, shared: 4 * GB }), row("c", { size: 10, shared: 5 })] });
+          const card = groupCard(GROUPS.find(g => g.id === "safe"), rowsOf("safe"));
+          out.shown = find(card, x => x.attrs && x.attrs["data-row"]).map(x => x.attrs["data-row"]);
+        """)
+        self.assertEqual(got["shown"], ["b"])
+
+    def test_confirming_models_that_share_files(self):
+        got = self.run_js("""
+          const say = async ids => { S.sel = new Set(ids); await openModal(); const t = textOf($("mSub")); closeModal(); return t; };
+          S.data = base({ small_bytes: 2e7, rows: [row("a", { shared: 4 * GB }), row("b", { shared: 4 * GB }), row("c", { shared: 5 }), row("d")] });
+          out.both = await say(["a", "b"]); out.one = await say(["a", "d"]); out.none = await say(["c", "d"]);
+        """)
+        more = "Models that share files can free more than this when you remove them together."
+        self.assertIn(more, got["both"])
+        self.assertNotIn(more, got["one"] + got["none"])
+
     def test_banner_uses_settled(self):
         got = self.run_js("""
           const job = { free_before: 1000 * GB, free_now: 1000 * GB, recorded: true, items: [

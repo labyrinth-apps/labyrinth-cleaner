@@ -119,6 +119,8 @@ def _row(rid, group, members, label, path):
         "upper_bound": bool(lead.meta.get("upper_bound")),
         # Another row that deletes this one too (an emulator's wipe data covers its snapshots).
         "covered_by": lead.meta.get("covered_by"),
+        # Bytes this one uses together with others (Ollama copies): removing it alone keeps them.
+        "shared": lead.meta.get("shared", 0),
         "cost_tag": lead.cost_tag,
         "cost": lead.cost,
         "stale": core.stale_label(stale_days) if group == "time" else None,
@@ -215,8 +217,9 @@ def disk_map(res: core.ScanResult, extras: dict) -> list:
         # Simulator data folders are measured whole in extras["sim_devices"].
         # Docker has no separate total: its segment is the sum of its items.
         if (seg in ITEM_SIZED and it.kind != "simctl-unavailable"
-                and not it.key.startswith("simdevice:")):
+                and not it.key.startswith(("simdevice:", "ollama:"))):
             size[seg] += it.size or 0
+    size["models"] += res.ollama_bytes       # each stored file once: its rows leave out shared ones
     size["apps"] = res.app_bytes
     size["homebrew"] = res.homebrew_bytes
     size["sim"] += extras.get("sim_devices", 0)

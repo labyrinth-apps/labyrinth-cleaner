@@ -427,6 +427,45 @@ final class TrashCheckTests: XCTestCase {
         return path
     }
 
+    func testLmStudioModelFolderMovesWhole() throws {
+        for root in [".lmstudio/models", ".cache/lm-studio/models"] {
+            _ = try mkfile("\(root)/pub/model/m.gguf", "x")
+            _ = try mkfile("\(root)/pub/model/config.json", "x")
+            let d = p("\(root)/pub/model")
+            XCTAssertEqual(try check(d).get(), .lmStudioModel, root)
+            let r = run(d)
+            XCTAssertEqual(r.code, 0, r.message)
+            XCTAssertFalse(fm.fileExists(atPath: d))
+            XCTAssertTrue(fm.fileExists(atPath: p(".Trash/model/config.json")))
+            try fm.removeItem(atPath: p(".Trash/model"))
+        }
+    }
+
+    func testLmStudioOtherFoldersRefused() throws {
+        for root in [".lmstudio/models", ".cache/lm-studio/models"] {
+            _ = try mkfile("\(root)/pub/model/deep/f", "x")
+            _ = try mkfile("\(root)/pub/file.txt", "x")
+            for rel in ["\(root)", "\(root)/pub", "\(root)/pub/model/deep", "\(root)/pub/file.txt"] {
+                assertRefused(run(p(rel)))
+                XCTAssertTrue(fm.fileExists(atPath: p(rel)), rel)
+            }
+        }
+        for rel in [".lmstudio/chats/a/b", ".cache/other/models/a/b", ".cache/lm-studio/chats/a/b", ".LMStudio/models/a/b"] {
+            _ = try mkfile("\(rel)/f", "x")
+            assertRefused(run(p(rel)))
+        }
+    }
+
+    func testLmStudioSymlinkAndOwnerRefused() throws {
+        _ = try mkfile("disk2/pub/model/m.gguf", "x")
+        try fm.createDirectory(atPath: p(".lmstudio"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: p(".lmstudio/models"), withDestinationPath: p("disk2"))
+        assertRefused(run(p(".lmstudio/models/pub/model")))
+        _ = try mkfile(".cache/lm-studio/models/pub/model/m.gguf", "x")
+        assertFailure(checkTrashable(path: p(".cache/lm-studio/models/pub/model"), home: home, isRealHome: false,
+                                     uid: getuid() + 1), contains: "not owned by you")
+    }
+
     func testModelFileInProjectAccepted() throws {
         let f = try mksparse("Documents/Projects/x/models/a.gguf", overLimit)
         XCTAssertEqual(try check(f).get(), .modelFile)
