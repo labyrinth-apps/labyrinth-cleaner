@@ -22,7 +22,11 @@ SAME_SIZE = 0.1                     # a gone item this close to a new one: renam
 SAME_DISK = 0.01                    # another total size means another disk
 
 # Compared by their disk-map segment: single apps and packages come and go in the list.
-SEGMENT_TOTALS = {"apps": ("Applications", "Applications"), "homebrew": ("Homebrew", "Homebrew")}
+# Ollama's models share files: one row can jump when a copy of it goes. Its total isn't a block
+# of the map, so it leads to the block its rows are in.
+SEGMENT_TOTALS = {"apps": ("Applications", "Applications", "apps"),
+                  "homebrew": ("Homebrew", "Homebrew", "homebrew"),
+                  "ollama": ("Ollama", "Ollama models", "models")}
 # Downloads has its own total row; the Trash grows when this app moves files there.
 SKIP_CATEGORIES = frozenset({"Downloads", "Applications", "Homebrew", "Trash"})
 # Docker says what is reclaimable, which rises when a container stops. Simulators become
@@ -58,7 +62,7 @@ def snapshot(res: core.ScanResult, cfg: core.Config, segments: list, now: float)
         else:
             items.append({"k": i.key, "c": i.category, "l": i.label, "s": i.size, "p": i.path})
     return {"v": VERSION, "t": now, "fp": fingerprint(), "total": res.total_bytes,
-            "free": res.free_bytes, "segments": {s["id"]: s["bytes"] for s in segments},
+            "free": res.free_bytes, "segments": {**{s["id"]: s["bytes"] for s in segments}, "ollama": res.ollama_bytes},
             "roots": list(cfg.project_roots), "unmeasured": sorted(unmeasured), "items": items}
 
 
@@ -117,7 +121,7 @@ def compare(current: dict, scans: list, cleans: list, now: float) -> dict:
     for key, i in sorted(now_items.items(), key=lambda kv: (kv[1]["s"], kv[0])):
         cat = i.get("c")
         if (cat in SKIP_CATEGORIES or key in SKIP_KEYS or cat in unmeasured or key in unmeasured
-                or key.startswith(prefixes)):
+                or key.startswith(("ollama:", *prefixes))):
             continue
         if key in before:
             add(key, i.get("l"), i["s"] - before[key]["s"])
@@ -128,10 +132,10 @@ def compare(current: dict, scans: list, cleans: list, now: float) -> dict:
                 add(key, i.get("l"), i["s"], new=True)
             else:
                 add(key, i.get("l"), i["s"] - old_item["s"])
-    for seg, (category, label) in SEGMENT_TOTALS.items():
+    for seg, (category, label, block) in SEGMENT_TOTALS.items():
         a, b = (s.get("segments", {}).get(seg) for s in (old, current))
         if category not in unmeasured and _is_number(a) and _is_number(b):
-            add("segment:" + seg, label, b - a)
+            add("segment:" + block, label, b - a)
 
     rows.sort(key=lambda r: (-r["delta"], r["key"]))
     rows = rows[:MAX_ROWS]

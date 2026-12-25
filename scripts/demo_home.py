@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a fake home folder for trying the page or a debug app by hand.
 
-    python3 scripts/demo_home.py DIR [--history]
+    python3 scripts/demo_home.py DIR [--history] [--models]
 
 DIR must not exist yet. Prints the home folder to pass to --home / --fixture-home.
 It is the tests' fixture home, with a few folders padded (about 180 MB in all), so
@@ -11,6 +11,10 @@ sizes, the disk map and the totals look like something.
 600 MB, so it passes the growth threshold), one finished and one interrupted clean, and
 Documents/Projects as a saved project folder. Run the page without --projects to see it:
 that flag turns comparing off.
+
+--models adds Ollama and LM Studio models (two Ollama ones share a file) and Bun, Cargo, Yarn
+and Go caches, about 400 MB. Run the page with --fake-ollama NAMES (the ones in use, may be
+empty) to have the Ollama rows offered; without it they are held back.
 """
 
 import os
@@ -74,11 +78,46 @@ def add_history(home: str) -> None:
     c.abandon()                             # as if the process died here
 
 
+def add_models(home: str) -> None:
+    import hashlib
+    import json
+    root = os.path.join(home, ".ollama", "models")
+
+    def blob(data: bytes) -> dict:
+        digest = hashlib.sha256(data).hexdigest()
+        os.makedirs(os.path.join(root, "blobs"), exist_ok=True)
+        with open(os.path.join(root, "blobs", "sha256-" + digest), "wb") as f:
+            f.write(data)
+        return {"digest": "sha256:" + digest, "size": len(data)}
+
+    def model(name: str, tag: str, *layers: bytes) -> None:
+        raw = json.dumps({"config": blob(name.encode()), "layers": [blob(x) for x in layers]}).encode()
+        link = os.path.join(root, "manifests-v2", "ollama.com", "library", name, tag)
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink("../../../../blobs/" + blob(raw)["digest"].replace(":", "-"), link)
+    base = b"a" * 90_000_000
+    model("llama3.2", "latest", base)
+    model("my-assistant", "latest", base, b"Be brief.")
+    model("qwen3", "4b", b"b" * 60_000_000)
+    model("gemma3", "1b", b"c" * 40_000_000)
+    for rel, mb in ((".lmstudio/models/lmstudio-community/Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf", 70),
+                    (".lmstudio/models/mlx-community/gemma-3-4b-it-4bit/model.safetensors", 45),
+                    (".bun/install/cache/react.npm", 25), (".cargo/registry/cache/index/serde.crate", 30),
+                    (".yarn/berry/cache/react.zip", 28), ("go/pkg/mod/golang.org/x/text.go", 22)):
+        path = os.path.join(home, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"x" * (mb * 1_000_000))
+
+
 def main() -> int:
     args = sys.argv[1:]
     history = "--history" in args
     if history:
         args.remove("--history")
+    models = "--models" in args
+    if models:
+        args.remove("--models")
     if len(args) != 1 or args[0].startswith("-"):
         print(__doc__.strip(), file=sys.stderr)
         return 2
@@ -95,6 +134,8 @@ def main() -> int:
         with open(os.path.join(home, rel, "padding.bin"), "wb") as f:
             for _ in range(mb):
                 f.write(b"x" * 1_000_000)
+    if models:
+        add_models(home)
     if history:
         add_history(home)
     print(home)

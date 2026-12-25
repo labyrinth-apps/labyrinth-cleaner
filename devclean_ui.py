@@ -42,6 +42,7 @@ import devclean_brew  # noqa: E402
 import devclean_core as core  # noqa: E402
 import devclean_growth as growth  # noqa: E402
 import devclean_history as hist  # noqa: E402
+import devclean_modelapps as modelapps  # noqa: E402
 import devclean_report as report  # noqa: E402
 
 INDEX_HTML = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ui", "index.html")
@@ -67,7 +68,7 @@ class UIServer:
     def __init__(self, cfg: core.Config, sim: "core.SimctlProvider | None", *, fixture: bool,
                  xcode_check=core.xcode_running, runner=None, idle_timeout: "float | None" = 3600,
                  port: int = 0, measure=core.du_bytes, options: dict = None,
-                 fixed_roots: bool = False, docker=None, brew=None, app_mode: bool = False,
+                 fixed_roots: bool = False, docker=None, brew=None, ollama=None, app_mode: bool = False,
                  track_scans: bool = True):
         self.cfg, self.sim, self.fixture = cfg, sim, fixture
         self.xcode_check, self.measure = xcode_check, measure
@@ -81,6 +82,9 @@ class UIServer:
         if brew is not None:
             # Only `devclean ui --home ... --fake-brew DIR` passes one (see fake_brew).
             self.env = dataclasses.replace(self.env, brew=brew)
+        if ollama is not None:
+            # Only `devclean ui --home ... --fake-ollama NAMES` passes one (see FakeOllama).
+            self.env = dataclasses.replace(self.env, ollama=ollama)
         # Fixture data can carry real runtime UUIDs: never run xcrun in fixture mode.
         self.runner = runner or (core.fixture_runner if fixture else subprocess.run)
         # None: never exit for being idle (the app owns the server and stops it itself).
@@ -693,6 +697,27 @@ def fake_brew(dir: str):
                                     service_dirs=(os.path.join(root, "services"),))
 
 
+class FakeOllama:
+    """An Ollama for demos on a fixture home: lists the models in its folder, says the ones
+    named in `loaded` are in use, and never deletes. Nothing is contacted."""
+
+    def __init__(self, cfg: core.Config, loaded: str = ""):
+        self._cfg, self._loaded = cfg, {n for n in loaded.split(",") if n}
+
+    def models(self) -> dict:
+        store = modelapps.read_store(self._cfg)
+        return {n: (m.digest, m.when) for n, m in store.models.items()} if store else {}
+
+    def loaded(self) -> set:
+        return set(self._loaded)
+
+    def owner_ok(self) -> bool:
+        return True
+
+    def delete(self, name: str) -> None:
+        raise OSError("fake Ollama: nothing is ever removed")
+
+
 def _live_server(path: str):
     """(url, options) if a devclean server answers at the URL in `path`, else None."""
     try:
@@ -759,12 +784,12 @@ def _watch_stdin():
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-def _run_app(cfg, sim, fixture, args, options, docker, brew, track_scans) -> int:
+def _run_app(cfg, sim, fixture, args, options, docker, brew, ollama, track_scans) -> int:
     """`devclean ui --app`: own server, no URL file, no idle exit, one handshake line on stdout."""
     srv = UIServer(cfg, sim, fixture=fixture,
                    xcode_check=(lambda: False) if args.home else core.xcode_running,
                    idle_timeout=None, options=options,
-                   fixed_roots=bool(args.projects), docker=docker, brew=brew, app_mode=True,
+                   fixed_roots=bool(args.projects), docker=docker, brew=brew, ollama=ollama, app_mode=True,
                    track_scans=track_scans)
     # Everything after the handler is installed sits inside the try: the app may close stdin
     # (and so the watcher send SIGTERM) right after reading the handshake, before
@@ -802,6 +827,7 @@ def main(argv=None) -> int:
     ap.add_argument("--idle-timeout", type=float, default=3600, help=argparse.SUPPRESS)
     ap.add_argument("--fake-docker", metavar="FILE", help=argparse.SUPPRESS)
     ap.add_argument("--fake-brew", metavar="DIR", help=argparse.SUPPRESS)
+    ap.add_argument("--fake-ollama", metavar="NAMES", help=argparse.SUPPRESS)
     ap.add_argument("--app", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.fake_docker and not args.home:
@@ -821,11 +847,15 @@ def main(argv=None) -> int:
         except OSError as e:
             ap.error(f"--fake-brew: {e}")
 
+    if args.fake_ollama is not None and not args.home:
+        ap.error("--fake-ollama needs --home (it is for demos on a fixture home)")
+
     cfg = core.Config(home=args.home or os.path.expanduser("~"), project_roots=tuple(
         os.path.abspath(os.path.expanduser(d)) for d in args.projects) if args.projects else None)
     # None for the real home: xcrun runs only when the developer tools are installed.
     sim = core.pick_simctl(args.simctl_fixture, args.no_simulators, bool(args.home))
     fixture = bool(args.home or args.simctl_fixture)
+    ollama = FakeOllama(cfg, args.fake_ollama) if args.fake_ollama is not None else None
     # Scans of other folders, without simulators or with fake ones can't be compared.
     track_scans = not (args.projects or args.no_simulators or (args.simctl_fixture and not args.home))
     options = {
@@ -836,10 +866,11 @@ def main(argv=None) -> int:
         "fixture": fixture,
         "fake_docker": os.path.realpath(args.fake_docker) if args.fake_docker else None,
         "fake_brew": os.path.realpath(args.fake_brew) if args.fake_brew else None,
+        "fake_ollama": args.fake_ollama,
     }
 
     if args.app:
-        return _run_app(cfg, sim, fixture, args, options, docker, brew, track_scans)
+        return _run_app(cfg, sim, fixture, args, options, docker, brew, ollama, track_scans)
 
     uf = url_file(cfg)
     srv = None
@@ -863,7 +894,7 @@ def main(argv=None) -> int:
             srv = UIServer(cfg, sim, fixture=fixture,
                            xcode_check=(lambda: False) if args.home else core.xcode_running,
                            idle_timeout=args.idle_timeout, options=options,
-                           fixed_roots=bool(args.projects), docker=docker, brew=brew,
+                           fixed_roots=bool(args.projects), docker=docker, brew=brew, ollama=ollama,
                            track_scans=track_scans)
             if threading.current_thread() is threading.main_thread():
                 signal.signal(signal.SIGTERM, _raise_interrupt)

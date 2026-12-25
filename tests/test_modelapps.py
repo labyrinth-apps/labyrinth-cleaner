@@ -303,6 +303,12 @@ class OllamaTests(ModelAppCase):
         self.assertGreaterEqual(d["third:1"].size, 11 * MB)
         self.assertLess(d["third:1"].size, 12 * MB)
 
+    def test_held_back_rows_explain_their_size(self):
+        self.o.add("a:1", BIG)
+        self.o.add("copy:1", BIG)
+        self.assertEqual(self.rows(ollama=None)["a:1"].note, "Open Ollama first. Shares 12.6 MB with copy:1. "
+                         "That space is freed when both are gone.")
+
     def test_deleting_both_that_share(self):
         self.o.add("a:1", BIG)
         self.o.add("copy:1", BIG)
@@ -384,7 +390,8 @@ class OllamaTests(ModelAppCase):
         self.o.add("a:1", BIG)
         self.o.names["multi:1"]["when"] = 5            # Ollama describes one build, not the list
         d = self.rows()
-        self.assertEqual((d["multi:1"].tier, d["multi:1"].note), (core.PROTECTED, ma.OLLAMA_BUILDS))
+        self.assertEqual(d["multi:1"].tier, core.PROTECTED)
+        self.assertTrue(d["multi:1"].note.startswith(ma.OLLAMA_BUILDS))
         self.assertEqual(d["a:1"].tier, core.CAUTION)
         self.assertLess(d["a:1"].size, 40_000)
 
@@ -483,6 +490,52 @@ class OllamaTests(ModelAppCase):
     def test_small_models_not_listed(self):
         self.o.add("cloud:1", SMALL)
         self.assertEqual(self.rows(), {})
+
+
+class ReportTests(ModelAppCase):
+    def setUp(self):
+        super().setUp()
+        self.o = FakeOllama(self.home)
+        self.o.add("a:1", BIG)
+        self.o.add("copy:1", BIG)
+        self.d = self.scan(ollama=self.o)
+
+    def test_map_counts_each_stored_file_once(self):
+        import devclean_report as report
+        seg = {s["id"]: s for s in report.disk_map(self.res, {})}["models"]
+        self.assertEqual(seg["bytes"], self.res.ollama_bytes)
+        self.assertGreater(seg["bytes"], 12 * MB)
+        self.assertLess(seg["reclaimable"], MB)
+        rows = {r["id"]: r for r in report.build_rows(self.res.items, self.home)}
+        self.assertGreater(rows["ollama:a:1"]["shared"], 12 * MB)
+        self.assertEqual(rows["ollama:a:1"]["segment"], "models")
+
+    def test_growth_compares_one_total(self):
+        import devclean_growth as growth
+        old = growth.snapshot(self.res, self.cfg, [], 1_000_000)
+        self.o.delete("copy:1")
+        self.scan(ollama=self.o)                    # a:1 alone now "frees" all of it
+        new = growth.snapshot(self.res, self.cfg, [], 1_000_000 + 9 * 86400)
+        with mock.patch.object(growth, "MIN_GROWTH", MB):
+            self.assertEqual(growth.compare(new, [old], [], 1_000_000 + 9 * 86400)["rows"], [])
+            self.o.add("b:1", OTHER)
+            self.scan(ollama=self.o)
+            new = growth.snapshot(self.res, self.cfg, [], 1_000_000 + 9 * 86400)
+            (row,) = growth.compare(new, [old], [], 1_000_000 + 9 * 86400)["rows"]
+            self.assertEqual((row["key"], row["label"], row["new"]), ("segment:models", "Ollama models", False))
+            self.assertAlmostEqual(row["delta"], 11 * MB, delta=100_000)
+            old["unmeasured"].append("Ollama")
+            self.assertEqual(growth.compare(new, [old], [], 1_000_000 + 9 * 86400)["rows"], [])
+
+    def test_demo_ollama_never_deletes(self):
+        import devclean_ui as ui
+        fake = ui.FakeOllama(self.cfg, "copy:1")
+        d = self.scan(ollama=fake)
+        self.assertEqual((d["ollama:a:1"].tier, d["ollama:copy:1"].tier), (core.CAUTION, core.PROTECTED))
+        self.assertFalse(core.execute_item(d["ollama:a:1"], self.cfg, env=core.Env.fake(ollama=fake))[0])
+        self.assertIn("a:1", self.scan(ollama=self.o)["ollama:a:1"].label)
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            ui.main(["--fake-ollama", ""])
 
 
 class ClientTests(unittest.TestCase):

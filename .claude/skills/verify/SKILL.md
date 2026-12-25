@@ -17,6 +17,8 @@ python3 scripts/demo_home.py DIR
 
 For history or the "what grew" card, add `--history`: the home gets older scans, a finished and an interrupted clean, and its project folder saved in the settings. Then run the page **without** `--projects`, which turns comparing off.
 
+For Ollama, LM Studio or the package caches, add `--models` and run the page with `--fake-ollama NAMES` (the models in use, may be empty). If the Ollama, Go, Cargo, Bun, Yarn or conda code changed, also run `scripts/check_real_tools.py LAB`: it needs the real tools in a throwaway folder and says where they go.
+
 ## 2. Run the part that changed
 
 **The page.** Keep it running in the background and open the URL it prints:

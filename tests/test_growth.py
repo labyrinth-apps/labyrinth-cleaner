@@ -162,7 +162,7 @@ class SnapshotTests(unittest.TestCase):
     def test_fields(self):
         s = self.snapshot(self.item("a", 3), unmeasured=frozenset({"Docker"}))
         self.assertEqual(s, {"v": 1, "t": 123.0, "fp": growth.fingerprint(), "total": 9, "free": 5,
-                             "segments": {"apps": 7}, "roots": [], "unmeasured": ["Docker"],
+                             "segments": {"apps": 7, "ollama": 0}, "roots": [], "unmeasured": ["Docker"],
                              "items": [{"k": "a", "c": "Cache", "l": "a", "s": 3, "p": "/x"}]})
 
     def test_left_out_items_are_unmeasured(self):

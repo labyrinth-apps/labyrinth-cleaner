@@ -386,6 +386,7 @@ def ollama_items(cfg, env, unmeasured: Optional[set] = None) -> tuple:
         note = held or (OLLAMA_BUILDS if m.builds else
                         f"In use now. Stop it with `ollama stop {name}`" if name in loaded else "")
         if note:
+            note = f"{note.rstrip('.')}. {text}" if text else note
             items.append(Item(tier=PROTECTED, kind="info", note=note, **kw))
         else:
             # The command says what happens; the API does it (run_ollama).

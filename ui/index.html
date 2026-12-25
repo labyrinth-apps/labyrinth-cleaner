@@ -1299,7 +1299,8 @@ function groupCard(g, rows) {
   card.append(head);
 
   const small = S.data.small_bytes;
-  let isTiny = r => r.size !== null && r.size < small;
+  // A model whose files another one uses too frees little on its own, but it isn't a small one.
+  let isTiny = r => r.size !== null && r.size < small && !(r.shared >= small);
   if (g.id === "brew") {
     // Versions of one tool sit together: none is folded away while another is shown.
     const fam = r => r.label.split("@")[0];
@@ -1435,7 +1436,9 @@ async function openModal() {
     ? "Deleting is permanent. Nothing goes to the Trash, so the space is freed right away."
     : "Moved to the Trash: you can Put Back, and the space is freed when you empty the Trash." +
       (toDelete.length ? " Deleted permanently: can't be undone." : "");
-  $("mSub").textContent = baseSub;
+  const sharing = rows.filter(r => r.shared >= S.data.small_bytes).length > 1
+    ? " Models that share files can free more than this when you remove them together." : "";
+  $("mSub").textContent = baseSub + sharing;
   $("mFree").textContent = human(free);
   $("mAfter").textContent = human(free + freed);
   $("mAfterWrap").hidden = false;
@@ -1490,7 +1493,7 @@ async function openModal() {
       for (const name of brew.libraries) list.append(el("div", { class: "mrow" }, el("span", { class: "l", text: name })));
     }
     const first = (brew.packages && brew.packages[0]) || keys[0].slice("brew:pkg:".length);
-    setCodeText($("mSub"), baseSub + " This can't be undone from the Trash. You can reinstall with `brew install " + first + "`.");
+    setCodeText($("mSub"), baseSub + sharing + " This can't be undone from the Trash. You can reinstall with `brew install " + first + "`.");
   } else {
     setCodeText($("mwarn"), brew.error || PREVIEW_FAILED);
     $("mwarn").hidden = false;
