@@ -1181,7 +1181,7 @@ class PageTests(unittest.TestCase):
     def test_page_has_required_hooks(self):
         html = self.html()
         for needle in ('id="app"', "X-Devclean-Token", "/api/scan", "/api/scan/status", "/api/clean", "/api/job/",
-                       'id="scanSvg"', 'id="scanSteps"', 'id="logoLamp"',
+                       'id="scanSvg"', 'id="scanSteps"', 'class="logo"',
                        "sessionStorage", "replaceState", "Nothing goes to the Trash",
                        "Select stale", "Review &amp; clean", "Menu bar turns amber below 30 GB",
                        "The scan is out of date", "small item",
