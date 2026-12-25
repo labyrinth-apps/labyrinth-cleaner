@@ -26,7 +26,14 @@ jobs:
       - name: Node is available (the page's script tests skip without it)
         run: node --version
       - name: Python tests
-        run: python3 -m unittest discover -s tests
+        # Takes about 3 minutes. A run still going after 10 prints where every thread is and
+        # stops; -v names the test it was in.
+        run: |
+          python3 - <<'EOF'
+          import faulthandler, unittest
+          faulthandler.dump_traceback_later(600, exit=True)
+          unittest.main(module=None, argv=["unittest", "discover", "-s", "tests", "-v"])
+          EOF
       - name: Swift tests
         if: ${{ !cancelled() }}
         run: swift test --package-path app

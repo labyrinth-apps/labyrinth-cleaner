@@ -819,6 +819,19 @@ class LifecycleTests(ServerTestCase):
                 proc.kill()
         self.assertFalse(os.path.exists(self.url_file()))
 
+    def test_sigterm_right_after_the_url_file_is_written(self):
+        code = ("import os, signal, sys; sys.path.insert(0, %r)\n"
+                "import devclean_ui as ui\n"
+                "real = ui._write_private\n"
+                "def write(path, text):\n"
+                "    real(path, text)\n"
+                "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                "ui._write_private = write\n"
+                "sys.exit(ui.main(['--home', %r, '--no-open']))\n" % (ROOT, self.home))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(os.path.exists(self.url_file()))
+
     def test_two_simultaneous_starts_give_one_server(self):
         cmd = [sys.executable, os.path.join(ROOT, "devclean"), "ui", "--home", self.home,
                "--no-open", "--idle-timeout", "2"]
@@ -1552,7 +1565,10 @@ class AppModeTests(ServerTestCase):
                     'rc=$?\necho "END $*" >> "$E2E_MARK"\nexit $rc\n')
         os.chmod(fake, 0o755)
         env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
-        env.update(PATH=bindir + ":/usr/bin:/bin", HOME=self.home, E2E_MARK=mark)
+        # HOME is another folder: fixture mode deletes nothing in what looks like the real home.
+        real = os.path.join(self.tmp, "real")
+        os.makedirs(real)
+        env.update(PATH=bindir + ":/usr/bin:/bin", HOME=real, E2E_MARK=mark)
         p = subprocess.Popen([sys.executable, "-E", "-s", "-X", "utf8", DEVCLEAN, "ui", "--app",
                               "--home", self.home], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env=env, cwd="/")

@@ -458,6 +458,15 @@ def version_key(v: str) -> tuple:
     return tuple(int(x) for x in re.findall(r"\d+", v or ""))
 
 
+def list_names(path: str) -> list:
+    """The sorted names in a folder, [] when it can't be read: one locked folder must not fail
+    the whole scan (`_unreadable_parents` reports it)."""
+    try:
+        return sorted(os.listdir(path))
+    except OSError:
+        return []
+
+
 def du_bytes(path: str) -> Optional[int]:
     try:
         r = subprocess.run(["du", "-sk", path], capture_output=True, text=True, timeout=900)
@@ -835,7 +844,7 @@ def scan_gradle_versions(cfg: Config) -> list:
     d = cfg.gradle_caches
     if not os.path.isdir(d):
         return []
-    versions = [n for n in os.listdir(d)
+    versions = [n for n in list_names(d)
                 if GRADLE_VERSION_RE.match(n) and os.path.isdir(os.path.join(d, n))
                 and not os.path.islink(os.path.join(d, n))]
     if not versions:
@@ -876,7 +885,7 @@ def scan_gradle_extras(cfg: Config) -> list:
 
     dists = os.path.join(gradle, "wrapper", "dists")
     if real_dir(dists):
-        names = sorted(n for n in os.listdir(dists) if real_dir(os.path.join(dists, n)))
+        names = sorted(n for n in list_names(dists) if real_dir(os.path.join(dists, n)))
         keys = {n: version_key(m.group(1)) for n in names if (m := GRADLE_WRAPPER_RE.match(n))}
         newest = max(keys.values()) if keys else None
         for n in sorted(names, key=lambda n: (n not in keys, keys.get(n, ()), n)):
@@ -895,7 +904,7 @@ def scan_gradle_extras(cfg: Config) -> list:
     jdks = os.path.join(gradle, "jdks")
     if real_dir(jdks):
         archives = []
-        for n in sorted(os.listdir(jdks)):
+        for n in list_names(jdks):
             path = os.path.join(jdks, n)
             if real_dir(path):
                 argv = ["rm", "-rf", "--", path]
@@ -932,7 +941,7 @@ def scan_device_support(cfg: Config) -> list:
     if not os.path.isdir(d):
         return []
     groups, items = {}, []
-    for name in sorted(os.listdir(d)):
+    for name in list_names(d):
         path = os.path.join(d, name)
         if not os.path.isdir(path) or os.path.islink(path):
             continue
@@ -1044,15 +1053,15 @@ def scan_android(cfg: Config) -> list:
         return []
     used, unreadable, unlistable = android_protection(cfg)
     items = []
-    for api in sorted(os.listdir(root)):
+    for api in list_names(root):
         api_d = os.path.join(root, api)
         if not os.path.isdir(api_d):
             continue
-        for tag in sorted(os.listdir(api_d)):
+        for tag in list_names(api_d):
             tag_d = os.path.join(api_d, tag)
             if not os.path.isdir(tag_d):
                 continue
-            for abi in sorted(os.listdir(tag_d)):
+            for abi in list_names(tag_d):
                 path = os.path.join(tag_d, abi)
                 if not os.path.isdir(path) or os.path.islink(path):
                     continue
@@ -1794,6 +1803,7 @@ def _unreadable_parents(cfg: Config) -> set:
         (cfg.p(".cache/huggingface/hub"), ("hfmodel:",)),
         (cfg.p("Library/Application Support/MobileSync/Backup"), ("ios-backups",)),
         (cfg.p("Library/Developer/Xcode/Archives"), ("archive:",)),
+        (cfg.device_support_dir, ("devsupport:",)),
         (cfg.gradle_caches, ("gradle:", "gradle-modules")),
         (cfg.p(".gradle/wrapper/dists"), ("gradlewrap:",)),
         (cfg.p(".gradle/jdks"), ("gradlejdk:", "gradle-jdk-archives")),
@@ -2459,18 +2469,17 @@ FINDER_APPS_DENIED = ("macOS didn't let Labyrinth Cleaner ask Finder to move app
                       "then try again.")
 FINDER_TIMED_OUT = "Finder took too long. Scan again to see what moved."
 FIXTURE_APP_REFUSAL = "REFUSED: fixture mode never moves apps outside the fixture home"
-FIXTURE_REAL_HOME_REFUSAL = "REFUSED: fixture mode never moves anything from your real home to the Trash"
+FIXTURE_REAL_HOME_REFUSAL = "REFUSED: fixture mode never deletes or moves anything in your real home"
 FIXTURE_TMP_REFUSAL = "REFUSED: fixture mode never deletes temp folders outside the fixture home"
 
 
 def _fixture_refusal(it: Item, cfg: Config, runner: Callable) -> Optional[str]:
-    """Development never moves a real app or file to the Trash. Fixture runs only move apps
-    inside cfg.home, and nothing at all when cfg.home is the real home (`--simctl-fixture`
-    without `--home`). Nor does it delete a temp folder outside cfg.home (the real
-    /private/tmp)."""
+    """Development never deletes or moves anything real. Fixture runs change nothing at all when
+    cfg.home is the real home (`--simctl-fixture` without `--home`), only move apps inside
+    cfg.home, and don't delete a temp folder outside it (the real /private/tmp)."""
     if runner is not fixture_runner:
         return None
-    if it.kind in ("trash", "finder-trash") and is_real_home(cfg.home):
+    if is_real_home(cfg.home):
         return FIXTURE_REAL_HOME_REFUSAL
     if it.key.startswith("app:") and not (it.path and is_within(os.path.normpath(it.path), cfg.home)
                                           and it.path != cfg.home):

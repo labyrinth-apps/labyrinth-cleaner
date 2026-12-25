@@ -937,6 +937,23 @@ class AppGate(AppsTestBase):
         self.assertFalse(os.path.exists(self.helper_log))
         self.assertTrue(os.path.isdir(mine))
 
+    def test_fixture_mode_never_deletes_anything_from_the_real_home(self):
+        """--simctl-fixture without --home: fake simulators, but the folders are the user's."""
+        d = os.path.join(self.home, "Library", "Developer", "Xcode", "DerivedData")
+        os.makedirs(d, exist_ok=True)
+        one = core.Item(key="derived-data", category="Cache", label="x", tier=core.SAFE, path=d)
+        two = core.Item(**{**one.__dict__, "kind": "paths", "argv": ["rm", "-rf", "--", d]})
+        with mock.patch.object(core, "is_real_home", return_value=True):
+            for it in (one, two):
+                self.assertEqual(core.execute_item(it, self.cfg, runner=core.fixture_runner,
+                                                   env=self.env(), now=NOW),
+                                 (False, core.FIXTURE_REAL_HOME_REFUSAL))
+        self.assertTrue(os.path.isdir(d))
+        # A fixture home of its own is still cleaned.
+        self.assertEqual(core.execute_item(one, self.cfg, runner=core.fixture_runner,
+                                           env=self.env(), now=NOW)[0], True)
+        self.assertFalse(os.path.exists(d))
+
     def test_is_real_home(self):
         self.assertTrue(core.is_real_home("~"))
         self.assertFalse(core.is_real_home(self.home))
