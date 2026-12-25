@@ -292,19 +292,25 @@ def main(argv=None):
             print("Aborted. Nothing deleted.")
             return 1
 
+    import devclean_history as hist
     before = core.free_space(cfg.home)
     failures = 0
+    record = hist.History(cfg.home).begin_clean("cli", chosen, before)
     results = core.execute_items(chosen, cfg, sim, runner=runner, env=env)
     for it in chosen:
         print(f"  deleting {it.label} ({human(it.size)}) ...", end="", flush=True)
         _, ok, msg = next(results)
         print(c(" done", "32") if ok else c(f" {msg}", "31"))
         failures += not ok
+        record.outcome(it.key, hist.outcome_status(it.kind, ok, msg), "" if ok else msg)
     after = core.free_space(cfg.home)
+    record.end(after)
     print(f"\nDisk free: {human(before)} -> {human(after)} (+{human(max(after - before, 0))})")
     if after - before < total * 0.5:
         print(c("Freed less than expected: APFS may release space lazily or a Time Machine "
                 "local snapshot holds it (`tmutil listlocalsnapshots /`).", "33"))
+    if not record.ok:
+        print(c("note: this clean couldn't be saved to History.", "33"))
     return 1 if failures else 0
 
 

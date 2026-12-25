@@ -18,6 +18,7 @@ Security model (see docs/superpowers/specs/2026-11-11-devclean-ui-design.md):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hmac
 import http.client
@@ -40,6 +41,8 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import devclean_brew  # noqa: E402
 import devclean_core as core  # noqa: E402
+import devclean_growth as growth  # noqa: E402
+import devclean_history as hist  # noqa: E402
 import devclean_report as report  # noqa: E402
 
 INDEX_HTML = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ui", "index.html")
@@ -64,7 +67,8 @@ class UIServer:
     def __init__(self, cfg: core.Config, sim: "core.SimctlProvider | None", *, fixture: bool,
                  xcode_check=core.xcode_running, runner=None, idle_timeout: "float | None" = 3600,
                  port: int = 0, measure=core.du_bytes, options: dict = None,
-                 fixed_roots: bool = False, docker=None, brew=None, app_mode: bool = False):
+                 fixed_roots: bool = False, docker=None, brew=None, app_mode: bool = False,
+                 track_scans: bool = True):
         self.cfg, self.sim, self.fixture = cfg, sim, fixture
         self.xcode_check, self.measure = xcode_check, measure
         # Project folders given with --projects: the settings can't change them.
@@ -83,6 +87,11 @@ class UIServer:
         self.idle_timeout = idle_timeout
         # Started by the Mac app: shows the first-run welcome. Never true for `devclean ui`.
         self.app_mode = app_mode
+        # False when the options make this scan look at other things than the usual one: it is
+        # neither saved nor compared. Cleans are recorded either way.
+        self.track_scans = track_scans
+        self.history = hist.History(cfg.home)
+        self._unsettled = None       # (clean id or None, free_before) until the next scan
         # What this server was started with; a second `devclean ui` reuses it only on a match.
         self.options = dict(options or {}, fixture=fixture)
         self.token = secrets.token_urlsafe(32)
@@ -213,6 +222,8 @@ class UIServer:
         t0 = time.time()
         with self._lock:
             cfg, gen = self.cfg, self._settings_gen
+            # Taken now: only a scan that starts after a clean can say what it freed.
+            unsettled, self._unsettled = self._unsettled, None
 
         def on_progress(ev: dict):
             if flight is None:
@@ -247,10 +258,55 @@ class UIServer:
             extras = extras_f.result()
         scan_id = secrets.token_hex(8)
         payload = report.scan_payload(res, cfg, scan_id, round(time.time() - t0, 1), extras)
+        payload["settled"] = self._settle(unsettled, res.free_bytes)
+        payload["growth"], payload["history_saved"] = self._track(res, cfg, payload["segments"])
         with self._lock:
             if gen == self._settings_gen:     # a scan of the old folders is never cleanable
                 self._latest = (scan_id, {i.key: i for i in res.items}, cfg)
         return payload
+
+    def _settle(self, unsettled, free_after: int):
+        """What the last clean freed, now that a scan followed it (macOS can release space late).
+        The page's banner and History both show this number."""
+        if unsettled is None:
+            return None
+        clean_id, before = unsettled
+        if clean_id is not None:
+            self.history.settle(clean_id, free_after)
+        return {"free_before": before, "free_after": free_after, "freed": max(0, free_after - before)}
+
+    def _track(self, res, cfg, segments: list) -> tuple:
+        """(growth, saved): compare this scan with an earlier one, then save it. Never raises:
+        a scan is worth showing without its history."""
+        if not self.track_scans:
+            return None, True
+        now = time.time()
+        try:
+            snap = growth.snapshot(res, cfg, segments, now)
+        except Exception:
+            return None, False
+        try:
+            grew = growth.compare(snap, self.history.scans(), self.history.cleans(), now)
+        except Exception:
+            grew = None
+        return grew, self.history.save_scan(snap)
+
+    # -------------------------------------------------------------- history
+
+    def history_payload(self) -> dict:
+        cleans, scans = self.history.cleans(), self.history.scans()
+        return {"cleans": cleans,
+                "chart": [{"t": s["t"], "free": s["free"], "total": s["total"]} for s in scans],
+                "since": min((x["t"] for x in cleans + scans), default=None),
+                "folder": core.tilde(self.history.dir, self.cfg.home)}
+
+    def clear_history(self) -> tuple:
+        if self._job_running:
+            return 409, {"error": hist.CLEAR_BUSY}
+        ok, error = self.history.clear()
+        if ok:
+            return 200, {"ok": True}
+        return (409 if error == hist.CLEAR_BUSY else 500), {"error": error}
 
     # -------------------------------------------------------------- settings
 
@@ -342,7 +398,7 @@ class UIServer:
                 return 409, {"error": "a clean is already running"}
             chosen = core.execution_order([items[k] for k in dict.fromkeys(keys)])
             job_id = secrets.token_hex(8)
-            job = {"job_id": job_id, "state": "running",
+            job = {"job_id": job_id, "state": "running", "recorded": None,
                    "free_before": core.free_space(self.cfg.home),
                    "items": [{"key": it.key, "label": it.label, "size": it.size,
                               "upper_bound": bool(it.meta.get("upper_bound")),
@@ -379,10 +435,7 @@ class UIServer:
     @staticmethod
     def _finish(entry, it, ok, msg):
         entry["message"] = "" if ok else msg
-        if ok:
-            entry["status"] = "trashed" if it.kind in core.TRASH_KINDS else "done"
-        else:
-            entry["status"] = "refused" if msg.startswith("REFUSED: ") else "failed"
+        entry["status"] = hist.outcome_status(it.kind, ok, msg)
 
     def _run_job(self, job, chosen, cfg):
         pairs = list(zip(job["items"], chosen))
@@ -391,8 +444,19 @@ class UIServer:
         # core.execute_items, and it reports that row's outcome.
         covered = core.covered_keys(chosen)
         pair_of = {i.key: (e, i) for e, i in pairs}
+        record = self.history.begin_clean("app" if self.app_mode else "page", chosen,
+                                          job["free_before"])
+        written = set()
+
+        def record_outcomes():
+            """Write down what is newly known. Outside the lock: a write can wait a moment."""
+            for e in job["items"]:
+                if e["key"] not in written and e["status"] not in ("pending", "running"):
+                    written.add(e["key"])
+                    record.outcome(e["key"], e["status"], e["message"])
         try:
             for entry, it in pairs:
+                record_outcomes()         # those of the round before this one
                 with self._lock:
                     if entry["status"] != "pending":
                         continue          # already done in the Finder request below
@@ -446,8 +510,13 @@ class UIServer:
                         self._finish(e, i, ok, msg)
                         if ok and i.key in covered:
                             e["message"] = msg          # "Included in ..."
+            record_outcomes()
         finally:
+            with contextlib.suppress(OSError):      # without an end it reads as interrupted
+                record.end(core.free_space(self.cfg.home))
             with self._lock:
+                job["recorded"] = record.ok
+                self._unsettled = (record.id if record.ok else None, job["free_before"])
                 job["state"] = "done"
                 self.last_request = time.time()   # before clearing the flag: no idle-exit gap
                 self._job_running = False
@@ -521,6 +590,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(500, {"error": f"scan failed: {e}"})
             if path == "/api/scan/status":
                 return self._send(200, app.scan_status())
+            if path == "/api/history":
+                return self._send(200, app.history_payload())
             if path == "/api/settings":
                 return self._send(200, app.settings())
             if path.startswith("/api/job/"):
@@ -549,6 +620,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(status, out)
         if path == "/api/brew-preview":
             status, out = app.brew_preview(body)
+            return self._send(status, out)
+        if path == "/api/history/clear":
+            status, out = app.clear_history()
             return self._send(status, out)
         if path == "/api/settings/project-folders":
             status, out = app.change_project_folders(body)
@@ -681,12 +755,13 @@ def _watch_stdin():
     os.kill(os.getpid(), signal.SIGTERM)
 
 
-def _run_app(cfg, sim, fixture, args, options, docker, brew) -> int:
+def _run_app(cfg, sim, fixture, args, options, docker, brew, track_scans) -> int:
     """`devclean ui --app`: own server, no URL file, no idle exit, one handshake line on stdout."""
     srv = UIServer(cfg, sim, fixture=fixture,
                    xcode_check=(lambda: False) if args.home else core.xcode_running,
                    idle_timeout=None, options=options,
-                   fixed_roots=bool(args.projects), docker=docker, brew=brew, app_mode=True)
+                   fixed_roots=bool(args.projects), docker=docker, brew=brew, app_mode=True,
+                   track_scans=track_scans)
     # Everything after the handler is installed sits inside the try: the app may close stdin
     # (and so the watcher send SIGTERM) right after reading the handshake, before
     # serve_forever starts. That is a stop like any other, not an interrupt escaping as 130.
@@ -747,6 +822,8 @@ def main(argv=None) -> int:
     # None for the real home: xcrun runs only when the developer tools are installed.
     sim = core.pick_simctl(args.simctl_fixture, args.no_simulators, bool(args.home))
     fixture = bool(args.home or args.simctl_fixture)
+    # Scans of other folders, without simulators or with fake ones can't be compared.
+    track_scans = not (args.projects or args.no_simulators or (args.simctl_fixture and not args.home))
     options = {
         "home": cfg.home,
         "projects": list(cfg.project_roots),
@@ -758,7 +835,7 @@ def main(argv=None) -> int:
     }
 
     if args.app:
-        return _run_app(cfg, sim, fixture, args, options, docker, brew)
+        return _run_app(cfg, sim, fixture, args, options, docker, brew, track_scans)
 
     uf = url_file(cfg)
     lock = _startup_lock(uf)
@@ -778,7 +855,8 @@ def main(argv=None) -> int:
         srv = UIServer(cfg, sim, fixture=fixture,
                        xcode_check=(lambda: False) if args.home else core.xcode_running,
                        idle_timeout=args.idle_timeout, options=options,
-                       fixed_roots=bool(args.projects), docker=docker, brew=brew)
+                       fixed_roots=bool(args.projects), docker=docker, brew=brew,
+                       track_scans=track_scans)
         _write_private(uf, srv.url)
     finally:
         os.close(lock)   # releases the flock

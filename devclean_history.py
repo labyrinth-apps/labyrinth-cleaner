@@ -155,7 +155,7 @@ class History:
                         if f.read(1) != b"\n":      # a crash cut the last line short
                             data = b"\n" + data
                     return f.write(data) == len(data)
-        except _BAD:
+        except Exception:
             return False
 
     # -------------------------------------------------------------- cleans
@@ -176,7 +176,7 @@ class History:
                 "items": [{"key": i.key, "category": i.category, "label": i.label, "path": i.path,
                            "deletes": i.deletes, "kind": i.kind, "size": i.size,
                            "upper_bound": bool(i.meta.get("upper_bound"))} for i in items]})
-        except _BAD:
+        except Exception:              # a clean must go on whatever happens here
             rec.ok = False
         if not rec.ok:
             rec._release()
@@ -276,7 +276,7 @@ class History:
                         f.write(json.dumps(s) + "\n")
                 os.replace(tmp, self._path(SCANS))
             return True
-        except _BAD:
+        except Exception:
             if tmp is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
@@ -299,5 +299,5 @@ class History:
                     if n in (CLEANS, SCANS) or n in running or n.startswith(TMP_PREFIX):
                         os.unlink(self._path(n))
             return True, ""
-        except _BAD:
+        except Exception:
             return False, CLEAR_FAILED
