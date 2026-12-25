@@ -714,6 +714,9 @@ class FakeOllama:
     def owner_ok(self) -> bool:
         return True
 
+    def blob_path(self, name: str) -> str:
+        return os.path.join(self._cfg.p(modelapps.OLLAMA_DIR), "blobs", "any")
+
     def delete(self, name: str) -> None:
         raise OSError("fake Ollama: nothing is ever removed")
 

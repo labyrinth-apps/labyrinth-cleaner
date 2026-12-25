@@ -606,6 +606,14 @@ def _real_app_metadata(paths: list) -> dict:
     return _apps().mdls_metadata(paths)
 
 
+def _real_process_paths() -> list:
+    r = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True, timeout=10)
+    paths = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+    if r.returncode != 0 or not paths:
+        raise OSError(f"ps exit {r.returncode}")
+    return paths
+
+
 def _real_running_app_paths() -> set:
     return _general().running_bundle_paths()
 
@@ -669,6 +677,8 @@ class Env:
     user_uid: Callable[[], int] = os.getuid
     # Outermost .app paths of running processes; raises when they can't be listed.
     running_app_paths: Callable[[], set] = lambda: set()
+    # The program paths of the running processes; raises when they can't be listed.
+    process_paths: Callable[[], list] = lambda: []
     # `xcode-select -p`, or None when unknown.
     active_developer_dir: Callable[[], Optional[str]] = lambda: None
     # Names of the running Android emulators; raises when they can't be listed.
@@ -686,7 +696,7 @@ class Env:
                    docker=subprocess.run if shutil.which("docker") else None,
                    find_tool=lambda n: _tools().find_tool(n, home), tool_runner=subprocess.run,
                    find_conda=lambda: _pkgcaches().find_conda(home),
-                   ollama=_modelapps().OllamaClient())
+                   ollama=_modelapps().OllamaClient(), process_paths=_real_process_paths)
 
     @classmethod
     def fake(cls, **overrides) -> "Env":

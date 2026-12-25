@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -107,6 +108,18 @@ class LmStudioTests(ModelAppCase):
         self.assertFalse(self.execute(it, running_apps=boom)[0])
         self.assertTrue(os.path.isdir(it.path))
 
+    def test_held_back_while_the_background_service_runs(self):
+        key = self.model()
+        it = self.scan()[key]
+        for path in (self.P(".lmstudio/llmster/0.4/node"), "/opt/bin/llmster", self.P(".LMStudio/bin/x")):
+            held = self.scan(process_paths=lambda: ["/sbin/launchd", path])[key]
+            self.assertEqual((held.tier, held.note), (core.PROTECTED, "Quit LM Studio first"), path)
+            self.assertFalse(self.execute(it, process_paths=lambda: [path])[0])
+
+        def boom():
+            raise OSError("no")
+        self.assertEqual(self.scan(process_paths=boom)[key].note, ma.LMS_UNKNOWN)
+
     def test_changed_since_the_scan(self):
         key = self.model()
         f = self.P(f"{LMS}/pub/model/m-Q4.gguf")
@@ -180,6 +193,7 @@ class FakeOllama:
         self.blobs = os.path.join(self.root, "blobs")
         os.makedirs(self.blobs)
         self.names, self.in_use, self.calls, self.owner, self.fail, self.clock = {}, set(), [], True, None, 1_700_000_000
+        self.no_path = set()                       # models it gives no file path for
 
     def blob(self, data):
         digest = hashlib.sha256(data).hexdigest()
@@ -234,6 +248,14 @@ class FakeOllama:
     def loaded(self):
         self._call("loaded")
         return set(self.in_use)
+
+    def blob_path(self, name):
+        self._call("path " + name)
+        if name in self.no_path:
+            return None
+        m = json.loads(self.names[name]["raw"])
+        first = (m.get("layers") or m["manifests"])[0]["digest"]
+        return os.path.join(self.blobs, first.replace(":", "-"))
 
     def delete(self, name):
         self._call("delete " + name)
@@ -451,6 +473,68 @@ class OllamaTests(ModelAppCase):
         self.assertFalse(self.execute(it)[0])
         self.assertFalse([c for c in self.o.calls if c.startswith("delete")])
 
+    def moved(self):
+        """Ollama now keeps its models in a copy of the folder that kept every date (as
+        `cp -Rp` and `ditto` do); the old folder was left behind."""
+        other = os.path.join(self.base, "disk2")
+        os.makedirs(other)
+        shutil.copytree(self.o.root, os.path.join(other, "models"), symlinks=True)
+        new = FakeOllama(self.base + "/unused")
+        new.root, new.blobs = os.path.join(other, "models"), os.path.join(other, "models", "blobs")
+        new.names = {n: dict(m, paths=[p.replace(self.o.root, new.root) for p in m["paths"]])
+                     for n, m in self.o.names.items()}
+        for m in new.names.values():
+            for p in m["paths"]:
+                self.assertEqual(os.lstat(p).st_mtime_ns, os.lstat(p.replace(new.root, self.o.root)).st_mtime_ns)
+        return new
+
+    def test_a_copy_of_the_folder_with_the_same_dates(self):
+        self.o.add("a:1", BIG, v1=True)
+        self.o.add("b:1", OTHER)
+        it = self.rows()["a:1"]
+        new = self.moved()
+        self.held(ma.OLLAMA_ELSEWHERE, ollama=new)
+        self.assertFalse(self.execute(it, ollama=new)[0])
+        self.assertFalse([c for c in new.calls if c.startswith("delete")])
+        # Even if the switch happened after the last check, the model itself says where it is.
+        ok, msg = ma.run_ollama(it, self.cfg, core.Env.fake(ollama=new))
+        self.assertFalse(ok)
+        self.assertFalse([c for c in new.calls if c.startswith("delete")])
+        self.assertEqual(len(os.listdir(new.blobs)), len(os.listdir(self.o.blobs)))
+
+    def test_file_paths(self):
+        self.o.add("a:1", BIG)
+        self.o.add("b:1", OTHER)
+        self.o.no_path = {"a:1"}                       # b:1 still proves the folder
+        d = self.rows()
+        self.assertEqual({i.tier for i in d.values()}, {core.CAUTION})
+        self.assertEqual(self.execute(d["a:1"]), (True, "ok"))
+        self.o.no_path = {"b:1"}                       # nothing proves it
+        self.held(ma.OLLAMA_ELSEWHERE)
+
+    def test_ollama_lists_nothing(self):
+        self.o.add("a:1", BIG, listed=False)
+        self.held(ma.OLLAMA_ELSEWHERE)
+
+    def test_gives_up_on_a_slow_ollama(self):
+        self.o.add("a:1", BIG)
+        self.o.models = lambda: time.sleep(5)
+        t0 = time.time()
+        with mock.patch.object(ma, "OLLAMA_WAIT", 0.3):
+            self.held(ma.OLLAMA_CLOSED)
+        self.assertLess(time.time() - t0, 4)
+
+    def test_store_unreadable_after_the_delete(self):
+        self.o.add("a:1", BIG)
+        it = self.rows()["a:1"]
+        delete = self.o.delete
+
+        def and_break(name):
+            delete(name)
+            put(os.path.join(self.o.root, "manifests-v2", "ollama.com", "library", "bad", "1"), 5)
+        with mock.patch.object(self.o, "delete", and_break):
+            self.assertEqual(self.execute(it), (False, "Ollama said it removed a:1, but that couldn't be checked"))
+
     def test_loaded_model(self):
         self.o.add("a:1", BIG)
         self.o.add("b:1", OTHER)
@@ -593,6 +677,17 @@ class ClientTests(unittest.TestCase):
         for answer in ((500, b"{}"), (200, b"<html>"), (200, b"[]"), (200, b'{"models":[{}]}'), (200, b'{"models":null}')):
             with self.assertRaises(Exception):
                 self.client({"GET /api/tags": answer}).models()
+
+    def test_blob_path(self):
+        def ask(text):
+            return self.client({"POST /api/show": (200, json.dumps({"modelfile": text}).encode())}).blob_path("a:1")
+        head = "# To build a new Modelfile based on this, replace FROM with:\n# FROM a:1\n"
+        self.assertEqual(ask(head + "FROM /x y/blobs/sha256-1\nSYSTEM FROM /tmp/evil\n"), "/x y/blobs/sha256-1")
+        # The model's own text comes later and may hold anything.
+        self.assertEqual(ask(head + "FROM /a/blobs/1\nLICENSE \"\"\"\nFROM /b/blobs/2\n\"\"\""), "/a/blobs/1")
+        for none in (head + "FROM a:1\nFROM /b/blobs/2", head, ""):
+            self.assertIsNone(ask(none))
+        self.assertEqual(self.sent[1], ("POST", "/api/show", '{"model": "a:1"}'))
 
     def test_delete(self):
         c = self.client({"DELETE /api/delete": (200, b"")})

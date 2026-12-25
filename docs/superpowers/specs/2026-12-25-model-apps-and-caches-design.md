@@ -15,7 +15,7 @@ What success looks like: someone with these tools sees each model and cache with
 Tested on 2026-12-25 on Apple Silicon in a throwaway folder: Ollama 0.40.26, Go 1.27.5, Cargo 1.101.0, conda 26.11.0 (Miniforge), Yarn 4.9.2, and the installed Bun. LM Studio was **not** run. Its folder layout comes from its documentation.
 
 - **Ollama** copies share files. A model and its copy both report 91 MB, but removing one freed 4 KB. Removing the second freed the rest.
-- **Ollama** keeps names in two places: `manifests/` (plain files) and, in this version, `manifests-v2/` (symlinks into `blobs/`). A copy was only in the second. For every model, the API's digest was the SHA-256 of the manifest, and its date was the entry's own date to the nanosecond.
+- **Ollama** keeps names in two places: `manifests/` (plain files) and, in this version, `manifests-v2/` (symlinks into `blobs/`). A copy was only in the second. For every model, the API's digest was the SHA-256 of the manifest, and its date was the entry's own date to the nanosecond. But a copy of the folder made with `cp -Rp` or `ditto` and used through `OLLAMA_MODELS` gave the same names, digests and dates. `/api/show` told them apart: the first `FROM` line is the full path of the model's file.
 - **Ollama** deletes a model that is loaded without complaint. The API answers 200 for a delete and 404 for an unknown name. Nothing can be removed while its server is off.
 - **Go**'s module files are read-only: `rm -rf` fails with "Permission denied". `go clean -modcache` works and leaves `~/go/bin` alone.
 - **Conda**: `conda clean --packages --tarballs --dry-run --json` said 104 MB, and the real run freed about that. The whole `pkgs` folder was 458 MB. The environment still worked. The dry run also names the package folders it would clean.
@@ -41,9 +41,10 @@ Every row starts unticked on the page.
 - Ticking models that share files can free more than the page adds up. It never adds up to more than is freed. A row that shares a lot isn't folded away as a small item.
 - **The disk map and the growth total** count each stored file once, separately from the rows.
 - **Held back, with the reason:** Ollama isn't running ("Open Ollama first"), or the model is loaded ("In use now. Stop it with `ollama stop NAME`").
-- **The right folder:** Ollama can be set to keep its models elsewhere, and the app can't see that setting. Port 11434 could even lead to another computer. So models are offered only when both are true, and both are checked again right before each delete:
+- **The right folder:** Ollama can be set to keep its models elsewhere, and the app can't see that setting. Port 11434 could even lead to another computer. So models are offered only when all three are true, and they are checked again right before each delete:
   - the program listening on 127.0.0.1:11434 is Ollama, run by this user on this Mac;
-  - every model it lists has the same name, digest and date (to the microsecond) as an entry in this folder.
+  - every model it lists has the same name, digest and date (to the microsecond) as an entry in this folder;
+  - the file path Ollama gives for a model is in this folder's `blobs`. *(Added after the final review: without it, someone who had copied their models to another disk could have lost the copy in use.)*
 
   Otherwise the rows are held back: "Couldn't confirm that Ollama uses this folder".
 - **What counts as changed:** the name and digest must be the same as in the scan. The size it frees may have grown, because a copy was removed first, but not shrunk.
@@ -52,7 +53,7 @@ Every row starts unticked on the page.
 
 **LM Studio** (`~/.lmstudio/models`, and `~/.cache/lm-studio/models` from older versions)
 - One row per `<publisher>/<model>` folder, whatever the files inside are (GGUF or MLX). The whole folder moves, so Put Back restores it.
-- Held back while LM Studio runs ("Quit LM Studio first"), and when the app can't tell.
+- Held back while LM Studio or its background service (`llmster`) runs ("Quit LM Studio first"), and when the app can't tell.
 - The Trash helper gets one new rule: a real folder exactly two levels below one of those two folders. No symlink on the way, and owned by the user.
 - Before the helper is called, the delete check compares the folder with the scan: same folder, same total size, same newest file date. A file added since then means "scan again".
 - Models the user moved to another folder in LM Studio's settings aren't found. Adding that folder as a project folder lists its large model files, as today.
@@ -92,7 +93,7 @@ Every row starts unticked on the page.
 - Fixture runs never contact Ollama or run `go` or `conda`. No flag changes that. The check against the real tools is a separate developer script that calls the code directly with a temporary home, and refuses to start if anything is listening on Ollama's port.
 - Commands are fixed word for word, like Docker's, and run from the home folder with a minimal environment.
 - Python standard library only. No new permission prompts.
-- The scan doesn't wait more than 2 seconds for Ollama. Conda's dry run happens alongside other work.
+- The scan doesn't wait more than 4 seconds for Ollama, all questions together. Conda's dry run happens alongside other work.
 
 ## Non-goals
 

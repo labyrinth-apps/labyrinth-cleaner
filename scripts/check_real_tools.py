@@ -99,12 +99,16 @@ def ollama(lab: Lab) -> None:
     binary, store = os.path.join(lab.lab, "ollama/ollama"), lab.P(".ollama/models")
     shutil.rmtree(lab.P(".ollama"), ignore_errors=True)
     env = {"HOME": lab.home, "PATH": "/usr/bin:/bin", "TMPDIR": lab.lab}
-    server = subprocess.Popen([binary, "serve"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
+
+    def serve(**extra):
+        p = subprocess.Popen([binary, "serve"], env={**env, **extra}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             if lab.sh(binary, "list", ok=False).returncode == 0:
                 break
             time.sleep(0.1)
+        return p
+    server = serve()
+    try:
         lab.sh(binary, "pull", MODEL)
         lab.sh(binary, "cp", MODEL, COPY)
         rows = lab.rows()
@@ -136,6 +140,20 @@ def ollama(lab: Lab) -> None:
         server.terminate()
         server.wait(20)
     closed = lab.rows()["ollama:" + MODEL]
+    # A copy that keeps every date, and Ollama switched to it: the old folder is a leftover.
+    other = os.path.join(lab.lab, "moved-models")
+    shutil.rmtree(other, ignore_errors=True)
+    lab.sh("cp", "-Rp", store, other)
+    server = serve(OLLAMA_MODELS=other)
+    try:
+        moved = lab.rows()["ollama:" + MODEL]
+        check("held back when Ollama uses a copy elsewhere", moved.note == modelapps.OLLAMA_ELSEWHERE, moved.note)
+        check("and refused at the delete", not core.execute_item(it, lab.cfg, env=lab.env)[0])
+        check("and as the very last step", not modelapps.run_ollama(it, lab.cfg, lab.env)[0])
+        check("the copy still has the model", MODEL in lab.sh(binary, "list").stdout)
+    finally:
+        server.terminate()
+        server.wait(20)
     check("held back when Ollama is closed", closed.note == modelapps.OLLAMA_CLOSED, closed.note)
     check("and refused at the delete", not core.execute_item(it, lab.cfg, env=lab.env)[0])
 

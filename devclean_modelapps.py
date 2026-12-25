@@ -7,7 +7,8 @@ Ollama names models in manifest files and keeps their data in `blobs`, where mod
 a copy costs nothing, and deleting one of the two frees nothing. So a row's size is what only
 that model uses, and every name counts, also ones Ollama hides. If any manifest can't be read,
 none is offered. Deleting is Ollama's own (`DELETE /api/delete`, what `ollama rm` calls), and
-only after checking that the Ollama that answers is this user's and uses this very folder.
+only after checking that the Ollama that answers is this user's and uses this very folder: a
+copy of it on another disk can have the same names, digests and dates, so the file path decides.
 
 LM Studio keeps one folder per model, `<models>/<publisher>/<model>`. The user may have put it
 there by hand, so it only ever moves to the Trash, whole.
@@ -22,6 +23,7 @@ import os
 import re
 import stat
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
@@ -37,6 +39,7 @@ MIN_SIZE = 10 * 1024 ** 2                   # smaller ones (an entry for a cloud
 LMS_ROOTS = (".lmstudio/models", ".cache/lm-studio/models")     # now, and in older versions
 LMS_BUNDLE_ID, LMS_NAME = "ai.elementlabs.lmstudio", "LM Studio"
 LMS_RUNNING = "Quit LM Studio first"
+LMS_SERVICE = "llmster"                      # runs without the app, from ~/.lmstudio/llmster
 LMS_UNKNOWN = "Couldn't tell whether LM Studio is running"
 LMS_COST = "The whole model folder moves to the Trash. You can Put Back."
 
@@ -64,10 +67,12 @@ def _tree(path: str) -> tuple:
 
 def _lms_held(env) -> str:
     try:
-        apps = env.running_apps()
+        apps, paths = env.running_apps(), [p.casefold() for p in env.process_paths()]
     except Exception:
         return LMS_UNKNOWN
-    return LMS_RUNNING if any(b.casefold() == LMS_BUNDLE_ID or n == LMS_NAME for b, n in apps) else ""
+    running = (any(b.casefold() == LMS_BUNDLE_ID or n == LMS_NAME for b, n in apps)
+               or any("/.lmstudio/" in p or os.path.basename(p) == LMS_SERVICE for p in paths))
+    return LMS_RUNNING if running else ""
 
 
 def _lms_item(cfg, env, root: str, pub: str, name: str, held: str) -> Optional[Item]:
@@ -131,6 +136,7 @@ OLLAMA_CLOSED = "Open Ollama first"
 OLLAMA_UNREAD = "Couldn't read all of Ollama's models"
 OLLAMA_ELSEWHERE = "Couldn't confirm that Ollama uses this folder"
 OLLAMA_BUILDS = "Has several builds. Remove it with `ollama rm` in Terminal."
+OLLAMA_WAIT = 4                             # seconds for all questions of one check together
 OLLAMA_COST = ("Ollama downloads it again when you pull it. If you made or changed this model yourself, "
                "it can't be downloaded again.")
 OLLAMA_RESTORE = "Run `ollama pull` with its name, unless you made it yourself."
@@ -308,6 +314,14 @@ class OllamaClient:
     def loaded(self) -> set:
         return {m["name"] for m in json.loads(self._call("GET", "/api/ps"))["models"]}
 
+    def blob_path(self, name: str) -> Optional[str]:
+        """The full path of the model's main file, or None when Ollama doesn't give one. It is
+        the first FROM line; the model's own texts come later and may say anything."""
+        text = json.loads(self._call("POST", "/api/show", {"model": name}))["modelfile"]
+        first = next((l for l in text.splitlines() if l.startswith("FROM ")), "")
+        path = first[len("FROM "):].strip()
+        return path if os.path.isabs(path) else None
+
     def delete(self, name: str) -> None:
         self._call("DELETE", "/api/delete", {"model": name}, timeout=60)
 
@@ -326,12 +340,30 @@ class OllamaClient:
 
 # ---------------------------------------------------------------- Ollama: rows, check, delete
 
-def _ollama_state(store: Store, client) -> tuple:
+def _in_this_folder(path: Optional[str], cfg) -> bool:
+    return bool(path) and os.path.realpath(os.path.dirname(path)) == os.path.join(cfg.p(OLLAMA_DIR), "blobs")
+
+
+def _ollama_state(store: Store, cfg, client) -> tuple:
     """(why nothing can be removed or "", names Ollama lists or None, loaded names)."""
     if not store.complete:
         return OLLAMA_UNREAD, None, set()
     if client is None:
         return OLLAMA_CLOSED, None, set()
+    answer = []
+
+    def ask():
+        try:
+            answer.append(_ask_ollama(store, cfg, client))
+        except Exception:                   # an answer in no form we know: like no answer
+            pass
+    t = threading.Thread(target=ask, daemon=True)
+    t.start()
+    t.join(OLLAMA_WAIT)                     # each question has its own timeout; this bounds them all
+    return answer[0] if answer else (OLLAMA_CLOSED, None, set())
+
+
+def _ask_ollama(store: Store, cfg, client) -> tuple:
     try:
         listed, loaded = client.models(), client.loaded()
     except Exception:                       # off, slow, or not an Ollama
@@ -343,6 +375,18 @@ def _ollama_state(store: Store, client) -> tuple:
     for name, seen in listed.items():
         m = store.models.get(name)
         same = same and m is not None and (m.builds or (m.digest, m.when) == tuple(seen))
+    # A copy of the folder on another disk can match in all of that, dates included. Only the path
+    # of a file tells them apart, and one is enough: an Ollama has one models folder.
+    if same:
+        same = False
+        for name in sorted(listed):
+            try:
+                path = client.blob_path(name)
+            except Exception:
+                break
+            if path is not None:            # some kinds of model have none
+                same = _in_this_folder(path, cfg)
+                break
     return ("", set(listed), loaded) if same else (OLLAMA_ELSEWHERE, None, set())
 
 
@@ -370,7 +414,7 @@ def ollama_items(cfg, env, unmeasured: Optional[set] = None) -> tuple:
     sizes = {n: sum(store.sizes.get(b, 0) for b in m.blobs) for n, m in store.models.items()}
     if not any(s >= MIN_SIZE for s in sizes.values()):
         return [], store.total
-    held, listed, loaded = _ollama_state(store, env.ollama)
+    held, listed, loaded = _ollama_state(store, cfg, env.ollama)
     users = {}
     for name, m in store.models.items():
         for b in m.blobs:
@@ -405,12 +449,17 @@ def run_ollama(it: Item, cfg, env) -> tuple:
     """Ask Ollama to delete a validated model. Returns (ok, message)."""
     name = it.key[len("ollama:"):]
     try:
+        path = env.ollama.blob_path(name)
+        if path is not None and not _in_this_folder(path, cfg):
+            return False, f"REFUSED: {OLLAMA_ELSEWHERE}"
         env.ollama.delete(name)
     except Exception as e:
         return False, f"Ollama didn't remove it: {str(e) or type(e).__name__}"
     store = read_store(cfg)
-    if store is not None and (name in store.models or not store.complete):
+    if store is not None and name in store.models:
         return False, f"Ollama said it removed {name}, but it is still there"
+    if store is not None and not store.complete:
+        return False, f"Ollama said it removed {name}, but that couldn't be checked"
     return True, "ok"
 
 
