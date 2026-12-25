@@ -659,6 +659,8 @@ class Env:
     find_tool: Callable[[str], Optional[str]] = lambda name: None
     # Runs a tool's own clean command (never the general runner); None = no tools can run.
     tool_runner: Optional[Callable] = None
+    # This Mac's Ollama (devclean_modelapps.OllamaClient); None = never contacted.
+    ollama: Optional[Any] = None
     # The conda installation folders on this Mac.
     find_conda: Callable[[], list] = lambda: []
     # path -> {"last_used": float|None, "size": int|None, "archs": list|None}; missing = unknown.
@@ -683,7 +685,8 @@ class Env:
                    running_avds=_real_running_avds,
                    docker=subprocess.run if shutil.which("docker") else None,
                    find_tool=lambda n: _tools().find_tool(n, home), tool_runner=subprocess.run,
-                   find_conda=lambda: _pkgcaches().find_conda(home))
+                   find_conda=lambda: _pkgcaches().find_conda(home),
+                   ollama=_modelapps().OllamaClient())
 
     @classmethod
     def fake(cls, **overrides) -> "Env":
@@ -694,7 +697,8 @@ def fixture_env(cfg: Config, xcode_running: Callable[[], bool], fixture: bool) -
     """The env a CLI/UI run uses. Fixture mode never gets a docker runner, even when the
     config points at the real home (--simctl-fixture without --home)."""
     env = dataclasses.replace(default_env(cfg), xcode_running=xcode_running)
-    return dataclasses.replace(env, docker=None, brew=None, tool_runner=None) if fixture else env
+    return dataclasses.replace(env, docker=None, brew=None, tool_runner=None,
+                               ollama=None) if fixture else env
 
 
 def default_env(cfg: Config) -> Env:
@@ -1778,6 +1782,7 @@ class ScanResult:
     xcode_running: bool
     app_bytes: int = 0
     homebrew_bytes: int = 0
+    ollama_bytes: int = 0                # its whole store: rows leave out what models share
     # What this scan couldn't measure: item categories, item keys, or key prefixes ending in
     # ":". Their missing or zero sizes say nothing (devclean_growth never compares them).
     unmeasured: frozenset = frozenset()
@@ -1832,6 +1837,7 @@ def _unreadable_parents(cfg: Config) -> set:
         (cfg.p(".gradle/wrapper/dists"), ("gradlewrap:",)),
         (cfg.p(".gradle/jdks"), ("gradlejdk:", "gradle-jdk-archives")),
         (cfg.p(".lmstudio/models"), ("lmstudio:",)),
+        (cfg.p(".ollama/models/blobs"), ("Ollama",)),
         (cfg.p(".bun/install/cache"), ("bun-cache",)),
         (cfg.p(".cargo/registry/cache"), ("cargo-cache",)),
         (cfg.p(".yarn/berry/cache"), ("yarn-cache",)),
@@ -1929,6 +1935,8 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += g.scan_dot_cache(cfg, env, warnings)
     items += mf.items + _models().scan_cache_hub(cfg, env, mf.seen)
     items += _modelapps().lmstudio_items(cfg, env)
+    ollama_items, ollama_bytes = _modelapps().ollama_items(cfg, env, unmeasured)
+    items += ollama_items
     items += g.scan_logs(cfg, now)
     items += g.scan_trash(cfg)
     items += g.scan_backups(cfg)
@@ -2021,7 +2029,8 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     du = shutil.disk_usage(cfg.home)
     return ScanResult(items=items, warnings=warnings, free_bytes=free_space(cfg.home),
                       total_bytes=du.total, xcode_running=xr, app_bytes=app_bytes,
-                      homebrew_bytes=brew_bytes, unmeasured=frozenset(unmeasured))
+                      homebrew_bytes=brew_bytes, ollama_bytes=ollama_bytes,
+                      unmeasured=frozenset(unmeasured))
 
 
 # ---------------------------------------------------------------- safety gate
@@ -2239,6 +2248,7 @@ RESCANNERS = {
     "browser:": lambda key, cfg, sim, env, now: _browsers().rescan(key, cfg, env),
     "hfmodel:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
     "modelfile:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
+    "ollama:": lambda key, cfg, sim, env, now: _modelapps().ollama_items(cfg, env)[0],
     "lmstudio:": lambda key, cfg, sim, env, now: _modelapps().rescan_lmstudio(key, cfg, env),
     # A package's gate reads `info` only: a slow `cleanup -n` must not refuse every package.
     "tool:": lambda key, cfg, sim, env, now: _tools().scan_tools(cfg, env),
@@ -2484,6 +2494,9 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
     if it.kind == "pkgtool":
         _pkgcaches().validate(it, cfg, env)
         return
+    if it.kind == "ollama":
+        _modelapps().validate_ollama(it, fresh)
+        return
     raise UnsafeTarget(f"unknown item kind {it.kind}")
 
 
@@ -2627,6 +2640,11 @@ def execute_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
             return False, "REFUSED: fixture mode never runs go or conda"
         if env.tool_runner is None:
             return False, f"REFUSED: {it.label} can't be cleaned here"
+    if it.kind == "ollama":
+        if runner is fixture_runner:
+            return False, "REFUSED: fixture mode never contacts Ollama"
+        if env.ollama is None:
+            return False, f"REFUSED: {_modelapps().OLLAMA_CLOSED}"
     if it.kind == "brew":
         # Homebrew only ever runs through env.brew (via run_item), never the general runner.
         if runner is fixture_runner:
@@ -2643,6 +2661,8 @@ def execute_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         return _tools().run_item(it, env, cfg.home)
     if it.kind == "pkgtool":
         return _pkgcaches().run_item(it, cfg, env)
+    if it.kind == "ollama":
+        return _modelapps().run_ollama(it, cfg, env)
     if it.kind == "trash":
         argv = [helper, "--home", cfg.home, it.path]
     else:
