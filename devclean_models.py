@@ -41,8 +41,9 @@ def _real_dir(path: str) -> bool:
 
 
 def _skip_dirs(cfg) -> list:
-    """~/.cache and ~/.Trash have their own rows: nothing in them comes from a project root."""
-    return [os.path.realpath(cfg.p(".cache")), os.path.realpath(cfg.p(".Trash"))]
+    """~/.cache, ~/.Trash and LM Studio's models have their own rows: nothing in them comes from
+    a project root."""
+    return [os.path.realpath(cfg.p(d)) for d in (".cache", ".Trash", ".lmstudio/models")]
 
 
 def _where(root: str, dirpath: str) -> str:

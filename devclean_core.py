@@ -556,6 +556,12 @@ def _tools():
     return devclean_tools
 
 
+def _modelapps():
+    """devclean_modelapps, imported on first use (it imports this module)."""
+    import devclean_modelapps
+    return devclean_modelapps
+
+
 def _pkgcaches():
     """devclean_pkgcaches, imported on first use (it imports this module)."""
     import devclean_pkgcaches
@@ -1501,8 +1507,9 @@ def cost_for(it: Item) -> tuple:
         return "", it.note
     if it.key in FIXED_COSTS:
         return FIXED_COSTS[it.key]
-    if _pkgcaches().owns(it):
-        return _pkgcaches().cost(it)
+    for m in (_pkgcaches(), _modelapps()):
+        if m.owns(it):
+            return m.cost(it)
     # Chosen by key before any category branch: devtools' "Android" rows aren't system images.
     if _devtools().owns(it):
         return _devtools().cost(it)
@@ -1599,6 +1606,8 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         restore = _devtools().restore(it)
     elif _pkgcaches().owns(it):
         restore = _pkgcaches().restore(it)
+    elif _modelapps().owns(it):
+        restore = _modelapps().restore(it)
     elif it.kind in ("trash", "finder-trash"):
         restore = (DOWNLOAD_RESTORE if it.key.startswith(("download:", "app:", "modelfile:"))
                    else TRASH_RESTORE)
@@ -1822,6 +1831,7 @@ def _unreadable_parents(cfg: Config) -> set:
         (cfg.gradle_caches, ("gradle:", "gradle-modules")),
         (cfg.p(".gradle/wrapper/dists"), ("gradlewrap:",)),
         (cfg.p(".gradle/jdks"), ("gradlejdk:", "gradle-jdk-archives")),
+        (cfg.p(".lmstudio/models"), ("lmstudio:",)),
         (cfg.p(".bun/install/cache"), ("bun-cache",)),
         (cfg.p(".cargo/registry/cache"), ("cargo-cache",)),
         (cfg.p(".yarn/berry/cache"), ("yarn-cache",)),
@@ -1918,6 +1928,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     items += _browsers().scan_browsers(cfg, env, warnings, unmeasured=unmeasured)
     items += g.scan_dot_cache(cfg, env, warnings)
     items += mf.items + _models().scan_cache_hub(cfg, env, mf.seen)
+    items += _modelapps().lmstudio_items(cfg, env)
     items += g.scan_logs(cfg, now)
     items += g.scan_trash(cfg)
     items += g.scan_backups(cfg)
@@ -2228,6 +2239,7 @@ RESCANNERS = {
     "browser:": lambda key, cfg, sim, env, now: _browsers().rescan(key, cfg, env),
     "hfmodel:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
     "modelfile:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
+    "lmstudio:": lambda key, cfg, sim, env, now: _modelapps().rescan_lmstudio(key, cfg, env),
     # A package's gate reads `info` only: a slow `cleanup -n` must not refuse every package.
     "tool:": lambda key, cfg, sim, env, now: _tools().scan_tools(cfg, env),
     "bun-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
@@ -2276,6 +2288,7 @@ def validate_trash(it: Item, cfg: Config, env: Env, now: float,
     Downloads: a regular file (no symlink) inside ~/Downloads, at most two levels deep,
     with the inode, size and mtime the scan saw.
     Model files (`modelfile:` keys): see devclean_models.validate_file.
+    LM Studio models (`lmstudio:` keys): see devclean_modelapps.validate_lmstudio.
     Archives: a `.xcarchive` folder exactly at Archives/<date>/<name>.xcarchive.
     Applications (`app:` keys, kinds `trash` and `finder-trash`): see _validate_app.
     The rule itself was already re-applied by rescan_item with the fresh clock.
@@ -2311,6 +2324,9 @@ def validate_trash(it: Item, cfg: Config, env: Env, now: float,
         return
     if it.key.startswith("modelfile:"):
         _models().validate_file(it, cfg)
+        return
+    if it.key.startswith("lmstudio:"):
+        _modelapps().validate_lmstudio(it, cfg, env)
         return
     if it.key.startswith("archive:"):
         root = cfg.p("Library/Developer/Xcode/Archives")
@@ -2412,7 +2428,7 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         # still there but no longer qualifies (shrunk, moved out of reach), and a ~/.cache
         # row no longer offered (an old Hugging Face selection whose only folder was hub).
         # And a temp folder that changed, or isn't the user's, since the scan.
-        if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:",
+        if (it.key.startswith(("app:", "download:", "browser:", "hfmodel:", "modelfile:", "lmstudio:",
                                "dotcache:", "avdsnap:", "avdwipe:", "tmp:"))
                 and it.path
                 and os.path.lexists(it.path)):

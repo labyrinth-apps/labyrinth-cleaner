@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public enum TrashTarget: Equatable { case downloadsFile, archive, application, modelFile }
+public enum TrashTarget: Equatable { case downloadsFile, archive, application, modelFile, lmStudioModel }
 public struct TrashRefusal: Error, Equatable { public let message: String }
 
 /// `realpath(3)` as a String; nil if the path does not resolve.
@@ -71,6 +71,10 @@ private func hasModelExtension(_ name: [UInt8]) -> Bool {
     return modelFileExtensions.contains { lower.count >= $0.utf8.count && lower.suffix($0.utf8.count) == b($0)[...] }
 }
 
+/// devclean_modelapps.LMS_ROOTS: LM Studio's models folders below home, now and in older versions.
+/// A model is the folder exactly two levels below: `<publisher>/<model>`.
+private let lmStudioRoots = [[".lmstudio", "models"], [".cache", "lm-studio", "models"]].map { $0.map(b) }
+
 /// Why a model file at `rel` (components below home) is never moved, or nil.
 private func modelFileDenied(_ rel: [[UInt8]]) -> String? {
     let lower = rel.map(asciiLower)
@@ -85,6 +89,8 @@ private func modelFileDenied(_ rel: [[UInt8]]) -> String? {
 /// Model files (devclean_models): a regular file below home, in a folder, with a model
 /// extension (ASCII case-insensitive), larger than 500 MB, never in ~/Library, ~/.cache, the
 /// Trash, Downloads or a protected folder. Checked only when no other rule's place matches.
+/// LM Studio models (devclean_modelapps): a real folder exactly `<publisher>/<model>` below one of
+/// its models folders, owned by the user. The whole folder moves.
 /// Every comparison and every syscall uses the raw bytes of `path`.
 public func checkTrashable(path: String, home: String, isRealHome: Bool,
                            uid: uid_t = getuid()) -> Result<TrashTarget, TrashRefusal> {
@@ -128,6 +134,11 @@ public func checkTrashable(path: String, home: String, isRealHome: Bool,
               rel[5].count > 0, rel[5].suffix(10) == b(".xcarchive")[...] {
         target = .archive
         wantMode = S_IFDIR
+    } else if inHome, !inSystemApps, let root = lmStudioRoots.first(where: { isBelow(rel, $0) }),
+              rel.count == root.count + 2 {
+        // Before the model file rule: a model's folder may be named like a file.
+        target = .lmStudioModel
+        wantMode = S_IFDIR
     } else if inHome, !inSystemApps, rel.count >= 2, hasModelExtension(rel[rel.count - 1]) {
         if let why = modelFileDenied(rel) { return refuse("\(why): \(path)") }
         target = .modelFile
@@ -155,10 +166,11 @@ public func checkTrashable(path: String, home: String, isRealHome: Bool,
             case .downloadsFile, .modelFile: return refuse("not a regular file: \(shown)")
             case .archive: return refuse("not an .xcarchive folder: \(shown)")
             case .application: return refuse("not an application bundle: \(shown)")
+            case .lmStudioModel: return refuse("not a model folder: \(shown)")
             }
         }
     }
-    if target == .application, owner != uid { return refuse("not owned by you: \(path)") }
+    if target == .application || target == .lmStudioModel, owner != uid { return refuse("not owned by you: \(path)") }
     if target == .modelFile, size <= modelFileMinSize {
         return refuse("a model file must be larger than 500 MB: \(path)")
     }
