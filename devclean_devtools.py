@@ -375,7 +375,8 @@ def tmp_check(path: str, root_dev: int, now: float) -> Optional[tuple]:
 
 
 def scan_tmp(cfg, env, now: float, only: Optional[str] = None,
-             warnings: Optional[list] = None, clock=None) -> list:
+             warnings: Optional[list] = None, clock=None,
+             unmeasured: Optional[set] = None) -> list:
     """One "Check first" row per top-level entry of the temp root that is the user's, not a
     symlink, and passes tmp_check. Size and mtime come from that walk (no du afterwards).
     `only`: just the entry with that name (the gate's rescan), still found by listing.
@@ -400,6 +401,8 @@ def scan_tmp(cfg, env, now: float, only: Optional[str] = None,
         if only is None and clock() - start > TMP_SCAN_DEADLINE:
             if warnings is not None:
                 warnings.append(TMP_DEADLINE_WARNING)
+            if unmeasured is not None:
+                unmeasured.add(TEMP)
             break
         path = os.path.join(root, name)
         try:

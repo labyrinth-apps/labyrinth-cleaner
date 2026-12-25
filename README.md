@@ -6,7 +6,7 @@ Labyrinth Cleaner gets disk space back on a Mac. It shows what is using your dis
 
 The Mac app has a window and a menu-bar item. The window is the page described below, in its own window: scan, tick what you want back, review, clean. The menu bar shows your free disk space and refreshes every minute. It turns amber below 30 GB and red below 15 GB, and one notification fires when free space drops below 15 GB (again only after it has gone back above 20 GB). Its menu opens the window, toggles Open at Login and installs the command line tool. Nothing scans until you open the window.
 
-The menu bar shows Finder's "available" number, in decimal GB. That number includes purgeable space macOS can free by itself. The window and the command line show strict free space in binary units, the same as `df -h`. So the menu bar usually reads a few GB higher.
+The menu bar, the window and the command line all show Finder's "available" number, in decimal GB. That number includes purgeable space macOS can free by itself, so it is usually higher than what `df -h` shows.
 
 ## Install
 
@@ -245,6 +245,18 @@ Nothing is ticked when the page opens. Tick items, then press **Review & clean**
 
 The disk map measures only the folders devclean knows about. The rest of the disk is one grey block, "System, apps & other files". Measuring it would be slow and would trigger macOS privacy prompts. The first scan after a reboot can take a minute while the disk cache is cold. After that it takes about 15 s.
 
+## History and what grew
+
+**What grew.** Under the disk map, the page compares the scan with one from at least 7 days ago (or the oldest one, if none is that old) and names what grew by 500 MB or more, five things at most. The rest of the change is one line, "Everything else". *Show* jumps to an item and never ticks it. The first comparison appears the day after your first scan.
+
+Some things are left out on purpose, because they can look bigger without using more disk: files that are listed only once they are old enough (Downloads, logs, temp folders), Docker images and stopped containers, the Trash, anything a scan couldn't measure, and things the app didn't look for before an update or before you added a project folder. Their change is part of "Everything else".
+
+**History.** The *History* button lists every clean, from the app, the page and the command line: each item, its size, and whether it was deleted, moved to the Trash, refused or failed. You can search it by name or path, and it charts your free space. A clean that was cut off shows as *Interrupted*, and items whose outcome wasn't recorded say so. Dry runs aren't recorded.
+
+**Where it is kept.** Only on your Mac, in `~/Library/Application Support/Labyrinth Cleaner/History`, readable only by your account. It holds the names and paths of what was cleaned. Cleans stay until you choose **Clear history…**; scans are kept one per day, with their items for 90 days and only totals for 2 years. History never decides what is offered or deleted, and if it can't be written, the clean goes on and says so.
+
+Scans with `--projects` or `--no-simulators` look at different things, so they are neither saved nor compared.
+
 ## Removing the old DevcleanBar
 
 Earlier versions installed a separate menu-bar item, DevcleanBar. The app replaces it, and the app warns once if the old one is still running. To remove it:
@@ -326,6 +338,7 @@ Still never offered: a runtime with a running simulator, a running simulator, De
 - `devclean_general.py`: the general categories (app caches, logs, Trash, backups, Docker). The Downloads review list and Xcode archives live in `devclean_core.py`.
 - `devclean_core.py`: scan, protection rules, the safety gate, and the cost tag and cost line for each item. It has no terminal I/O.
 - `devclean_report.py`: turns a scan into what the page shows: rows, groups, the disk map and the headline.
+- `devclean_history.py`: the record of cleans and daily scans on disk. `devclean_growth.py`: compares two scans.
 - `devclean_ui.py` and `ui/index.html`: the local web server and the page. The page is a single HTML file with no build step.
 - `app/`: the Mac app (a Swift package): the window, the menu-bar item, the Trash helper, and `LabyrinthKit` with the logic that is tested.
 - `devclean-launcher`: the command-line entry point inside the app. It runs the app's own Python.

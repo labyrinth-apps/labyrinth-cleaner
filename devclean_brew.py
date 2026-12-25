@@ -255,7 +255,8 @@ def _family_note(f: Formula, listed: dict) -> Optional[str]:
     return "also installed: " + ", ".join(sorted(g.short for g in others))
 
 
-def scan_brew(cfg, env, warnings: list, sizes: bool = True, full: bool = True) -> tuple:
+def scan_brew(cfg, env, warnings: list, sizes: bool = True, full: bool = True,
+              unmeasured=None) -> tuple:
     """(items, Cellar + Caskroom bytes). Not `full`: package rows only, from `info` alone, with
     the same listing rules (a package's gate needs no `cleanup -n` or `autoremove -n`)."""
     brew = env.brew
@@ -277,6 +278,8 @@ def scan_brew(cfg, env, warnings: list, sizes: bool = True, full: bool = True) -
         read, racks = _read_brew(brew, full), {}
     if read is None:
         warnings.append(SCAN_WARNING)
+        if unmeasured is not None:
+            unmeasured.add(CATEGORY)
         return [], 0
 
     def rack_bytes(name):

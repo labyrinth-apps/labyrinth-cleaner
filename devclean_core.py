@@ -1199,14 +1199,18 @@ def warning_units(text: str) -> set:
     return units
 
 
-def scan_runtimes(cfg: Config, sim: SimctlProvider):
+def scan_runtimes(cfg: Config, sim: SimctlProvider, unmeasured: Optional[set] = None):
     """Return (items, warnings)."""
     if not sim.available:
+        if unmeasured is not None:
+            unmeasured.add("Simulator")
         return [], []
     try:
         sim_list = sim.list_all()
         images = sim.runtime_images()
     except Exception as e:  # xcrun missing, timeout, bad JSON
+        if unmeasured is not None:
+            unmeasured.add("Simulator")
         return [], [f"simulator scan skipped: {e}"]
     blocks, warns, warnings = runtime_protection(sim_list)
     runtimes = {r["identifier"]: r for r in sim_list.get("runtimes", []) if r.get("identifier")}
@@ -1741,6 +1745,9 @@ class ScanResult:
     xcode_running: bool
     app_bytes: int = 0
     homebrew_bytes: int = 0
+    # What this scan couldn't measure: item categories, item keys, or key prefixes ending in
+    # ":". Their missing or zero sizes say nothing (devclean_growth never compares them).
+    unmeasured: frozenset = frozenset()
 
     @property
     def offerable(self):
@@ -1752,6 +1759,9 @@ class ScanResult:
 
 TIER_ORDER = {SAFE: 0, OPTIN: 1, CAUTION: 2, REVIEW: 3, PROTECTED: 4}
 
+# Keys of what the walk of the project folders finds.
+PROJECT_KEY_PREFIXES = ("flutter:", "web:", "pods:", "venv:", "projgradle:", "hfmodel:", "modelfile:")
+
 SCAN_PHASES = (
     ("projects", "Projects & build folders"),
     ("xcode", "Xcode & developer caches"),
@@ -1761,6 +1771,56 @@ SCAN_PHASES = (
     ("apps", "Apps, Docker & Homebrew"),
     ("measure", "Measuring sizes"),
 )
+
+
+def _sized_folders(it: Item) -> list:
+    """The folders whose sizes make up `it`'s size."""
+    if it.kind == "simctl-unavailable":
+        paths = it.meta.get("paths", [])
+    elif it.kind == "paths":
+        paths = (it.argv or [])[3:]
+    else:
+        paths = [it.path] if it.path else []
+    return [p for p in paths if os.path.isdir(p)]
+
+
+def _unreadable_parents(cfg: Config) -> set:
+    """Entries for ScanResult.unmeasured: what isn't listed because the folder it would be in
+    can't be read. A scanner finds nothing there, which must not read as "nothing is there"."""
+    sdk = cfg.android_sdk
+    places = [(cfg.p(rel), (key,)) for key, _, rel, _, _ in cfg.fixed_targets] + [
+        (cfg.p(".cache"), ("dotcache:",)),
+        (cfg.p(".cache/huggingface"), ("dotcache:huggingface",)),
+        (cfg.p(".cache/huggingface/hub"), ("hfmodel:",)),
+        (cfg.p("Library/Application Support/MobileSync/Backup"), ("ios-backups",)),
+        (cfg.p("Library/Developer/Xcode/Archives"), ("archive:",)),
+        (cfg.gradle_caches, ("gradle:", "gradle-modules")),
+        (cfg.p(".gradle/wrapper/dists"), ("gradlewrap:",)),
+        (cfg.p(".gradle/jdks"), ("gradlejdk:", "gradle-jdk-archives")),
+        (cfg.p(".pub-cache"), ("pubcache",)),
+        (cfg.p(".dartServer"), ("dartserver",)),
+        (cfg.p("fvm/versions"), ("fvm:",)),
+        (cfg.avd_dir, ("avdsnap:", "avdwipe:")),
+        (os.path.join(sdk, "system-images"), ("android:",)),
+        (os.path.join(sdk, "ndk"), ("ndk:",))]
+    found = set()
+    for path, entries in places:
+        try:
+            with os.scandir(path):
+                pass
+        except PermissionError:
+            found.update(entries)
+        except OSError:
+            pass                        # not there: really nothing
+    return found
+
+
+def _listable(path: str) -> bool:
+    try:
+        with os.scandir(path):
+            return True
+    except OSError:
+        return False
 
 
 def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
@@ -1775,7 +1835,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
 
     sim, env = resolve_providers(cfg, sim, env)
     xr = (xcode_check or env.xcode_running)()
-    items, project_warnings = [], []
+    items, project_warnings, unmeasured = [], [], set()
     # Model findings ride on the project walk (no second walk); Hugging Face items carry
     # their size already, so size_of below skips them.
     mf = _models().Finder(cfg, env)
@@ -1788,6 +1848,8 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     emit("projects", "start", found_items=0)
     n0 = len(items)
     items += scan_projects(cfg, project_warnings, visit=visit)
+    if project_warnings:                 # a folder couldn't be read
+        unmeasured.update(PROJECT_KEY_PREFIXES)
     emit("projects", "done", count=len(items) - n0, found_items=len(items))
 
     emit("xcode", "start", found_items=len(items))
@@ -1810,7 +1872,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
 
     emit("simulators", "start", found_items=len(items))
     n0 = len(items)
-    rt_items, warnings = scan_runtimes(cfg, sim)
+    rt_items, warnings = scan_runtimes(cfg, sim, unmeasured)
     warnings = project_warnings + warnings
     items += rt_items
     items += scan_simulators(cfg, sim)
@@ -1819,11 +1881,11 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     emit("caches", "start", found_items=len(items))
     n0 = len(items)
     now = time.time() if now is None else now
-    items += _devtools().scan_tmp(cfg, env, now, warnings=warnings)
+    items += _devtools().scan_tmp(cfg, env, now, warnings=warnings, unmeasured=unmeasured)
     items += scan_downloads(cfg, env, now)
     g = _general()
-    items += g.scan_app_caches(cfg, env, warnings)
-    items += _browsers().scan_browsers(cfg, env, warnings)
+    items += g.scan_app_caches(cfg, env, warnings, unmeasured)
+    items += _browsers().scan_browsers(cfg, env, warnings, unmeasured=unmeasured)
     items += g.scan_dot_cache(cfg, env, warnings)
     items += mf.items + _models().scan_cache_hub(cfg, env, mf.seen)
     items += g.scan_logs(cfg, now)
@@ -1833,10 +1895,10 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
 
     emit("apps", "start", found_items=len(items))
     n0 = len(items)
-    app_items, app_bytes = _apps().scan_apps(cfg, env, now, warnings)
+    app_items, app_bytes = _apps().scan_apps(cfg, env, now, warnings, unmeasured=unmeasured)
     items += app_items
-    items += g.scan_docker(cfg, env)
-    brew_items, brew_bytes = _brew().scan_brew(cfg, env, warnings)
+    items += g.scan_docker(cfg, env, unmeasured)
+    brew_items, brew_bytes = _brew().scan_brew(cfg, env, warnings, unmeasured=unmeasured)
     items += brew_items
     items += _tools().scan_tools(cfg, env)
     items += scan_info(cfg)
@@ -1856,6 +1918,8 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
         def size_of(it: Item):
             nonlocal measured, found_bytes
             had_size = it.size is not None
+            if not had_size and not all(map(_listable, _sized_folders(it))):
+                unmeasured.add(it.key)      # du quietly reports 0 for a folder it can't read
             if (it.kind in ("path", "info", "simdevice", "trash", "tool") and it.path and it.size is None
                     and not it.key.startswith(("app:", "brew:"))
                     and os.path.isdir(it.path)):
@@ -1910,11 +1974,12 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
             if changed[d] is not None:
                 it.stale_days = max(0, int((now - changed[d]) // 86400))
 
+    unmeasured |= _unreadable_parents(cfg)
     items.sort(key=lambda i: (TIER_ORDER[i.tier], i.category, -(i.size or 0)))
     du = shutil.disk_usage(cfg.home)
     return ScanResult(items=items, warnings=warnings, free_bytes=free_space(cfg.home),
                       total_bytes=du.total, xcode_running=xr, app_bytes=app_bytes,
-                      homebrew_bytes=brew_bytes)
+                      homebrew_bytes=brew_bytes, unmeasured=frozenset(unmeasured))
 
 
 # ---------------------------------------------------------------- safety gate

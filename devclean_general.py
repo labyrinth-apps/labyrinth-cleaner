@@ -215,7 +215,8 @@ def signin_like(name: str) -> bool:
     return any(w in SIGNIN_WORDS for w in re.split(r"[^a-z0-9]+", low))
 
 
-def scan_app_caches(cfg: core.Config, env: core.Env, warnings: Optional[list] = None) -> list:
+def scan_app_caches(cfg: core.Config, env: core.Env, warnings: Optional[list] = None,
+                    unmeasured: Optional[set] = None) -> list:
     """One item per top-level folder of ~/Library/Caches, except macOS's own. Safe when the
     folder names its app, "Check first" with a warning when it doesn't. Fails closed (offers
     nothing, adds a warning) when the running apps can't be listed."""
@@ -227,11 +228,15 @@ def scan_app_caches(cfg: core.Config, env: core.Env, warnings: Optional[list] = 
     except Exception:
         if warnings is not None:
             warnings.append(RUNNING_APPS_WARNING)
+        if unmeasured is not None:
+            unmeasured.add("App cache")
         return []
     fixed = {os.path.realpath(cfg.p(rel)) for _, _, rel, _, _ in cfg.fixed_targets}
     try:
         names = sorted(os.listdir(root))
     except OSError:
+        if unmeasured is not None:
+            unmeasured.add("App cache")
         return []
     items = []
     for name in names:
@@ -421,20 +426,23 @@ def _docker_rows(out: str) -> dict:
     return {r["Type"]: r.get("Reclaimable", "") for r in rows}
 
 
-def scan_docker(cfg: core.Config, env: core.Env) -> list:
+def scan_docker(cfg: core.Config, env: core.Env, unmeasured: Optional[set] = None) -> list:
+    """`unmeasured` gets "Docker" when Docker gives no answer, "docker:builder" when only the
+    build cache's size is missing."""
+    missing = set() if unmeasured is None else unmeasured
     if env.docker is None:
+        missing.add("Docker")
         return []
     down = [Item(key="docker", category="Docker", label="Docker", tier=PROTECTED, kind="info",
                  note=DOCKER_DOWN_NOTE)]
     try:
         r = env.docker(["docker", "system", "df", "--format", "json"], capture_output=True,
                        text=True, timeout=DOCKER_TIMEOUT)
-        if r.returncode != 0:
-            return down
-        rows = _docker_rows(r.stdout)
+        rows = _docker_rows(r.stdout) if r.returncode == 0 else {}
     except Exception:
-        return down
+        rows = {}
     if "Build Cache" not in rows and "Images" not in rows:
+        missing.add("Docker")
         return down
     items = []
     if "Build Cache" in rows:
@@ -448,6 +456,8 @@ def scan_docker(cfg: core.Config, env: core.Env) -> list:
                 size = parse_buildx_reclaimable(du.stdout)
         except Exception:
             size = None
+        if size is None:
+            missing.add("docker:builder")
         items.append(Item(key="docker:builder", category="Docker", label="Docker build cache",
                           tier=OPTIN, kind="docker", argv=list(DOCKER_ARGV["docker:builder"]),
                           size=size))
