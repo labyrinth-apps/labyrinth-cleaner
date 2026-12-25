@@ -171,6 +171,21 @@
   .legend em{grid-column:2 / -1;font-style:normal;color:var(--safe);font-size:11.5px;font-variant-numeric:tabular-nums;margin-top:1px}
   .mapnote{margin-top:12px;font:italic 13px/1.4 var(--serif);color:var(--muted);border-left:2px solid var(--line2);padding:2px 0 2px 12px}
 
+  /* what grew */
+  .grew{padding:0 0 28px;margin-bottom:28px;border-bottom:1px solid var(--line)}
+  .grew h3{margin:0;font:400 20px/1.3 var(--serif);letter-spacing:-.01em}
+  .grow-rows{margin-top:14px}
+  .grow-row{display:grid;grid-template-columns:minmax(0,1fr) auto 52px;gap:16px;align-items:baseline;padding:9px 0;border-top:1px solid var(--line);font-size:13px}
+  .grow-row .gl{overflow-wrap:anywhere}
+  .grow-row .gd{font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+  .grow-row .ga{text-align:right}
+  .grow-row.rest{color:var(--muted)} .grow-row.rest .gd{font-weight:400}
+  .link{background:none;border:0;padding:0;color:var(--muted);font-size:12.5px;cursor:pointer;text-decoration:underline;text-decoration-color:var(--line2);text-underline-offset:3px}
+  .link:hover{color:var(--text);text-decoration-color:currentColor}
+  .grew-note{color:var(--muted);font-size:13px;margin-top:6px}
+  .grew-foot{margin-top:12px}
+  .item.flash{background:rgba(212,162,76,.16);box-shadow:inset 2px 0 0 var(--brass)}
+
   /* filters */
   .filters{display:flex;gap:6px;margin:0 0 16px;flex-wrap:wrap}
   .chip{padding:6px 11px;border-radius:3px;border:1px solid var(--line);background:transparent;font-size:12.5px;color:var(--muted);cursor:pointer}
@@ -539,6 +554,13 @@
       <div class="legend" id="legend"></div>
     </div>
 
+    <section class="grew" id="growth" aria-label="What grew" hidden>
+      <h3 id="growthTitle"></h3>
+      <div class="grow-rows" id="growthRows"></div>
+      <div class="grew-note" id="growthNote" hidden></div>
+      <div class="grew-foot"><button class="link" id="growthHistory">See history</button></div>
+    </section>
+
     <div class="filters" id="filters">
       <button class="chip on" data-f="all">All</button>
       <button class="chip" data-f="safe"><i style="background:var(--safe)"></i>Safe</button>
@@ -634,6 +656,14 @@ function age(ts) {
   const d = new Date(ts * 1000);
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+// "18 Dec", or "18 Dec 2024" when it isn't this year (or `year` is set).
+function dayText(ts, year) {
+  const d = new Date(ts * 1000);
+  return d.getDate() + " " + MONTHS[d.getMonth()] + (year || d.getFullYear() !== new Date().getFullYear() ? " " + d.getFullYear() : "");
+}
+function signed(n) { return (n < 0 ? "−" : "+") + human(Math.abs(n)); }
 
 function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
 
@@ -1028,9 +1058,68 @@ function render() {
   $("gunit").textContent = unit + " free";
 
   renderMap();
+  renderGrowth(d);
   renderFilters();
   renderGroups();
   updateSelection();
+}
+
+// ---------------------------------------------------------------- what grew
+const GROWTH_MIN = 500e6;     // devclean_growth.MIN_GROWTH
+
+function renderGrowth(d) {
+  const g = d.growth, ok = !!g && g.state === "ok", rows = $("growthRows"), notes = [];
+  $("growth").hidden = !g && d.history_saved !== false;
+  clear(rows);
+  let title = "";
+  if (ok) {
+    const since = dayText(g.since), change = Math.abs(g.free_delta);
+    title = "Since " + since + ": " + (change < GROWTH_MIN ? "about the same free space."
+      : human(change) + (g.free_delta < 0 ? " less" : " more") + " free space.");
+    if (g.freed >= GROWTH_MIN) title += " You freed " + human(g.freed) + " in that time.";
+    for (const r of g.rows) {
+      rows.append(growRow(r.label, r.new ? "New, " + human(r.delta) : signed(r.delta),
+        canShow(r.key) ? el("button", { class: "link", text: "Show", "aria-label": "Show " + r.label, onclick: () => showRow(r.key) }) : null));
+    }
+    if (Math.abs(g.other) >= GROWTH_MIN) rows.append(growRow("Everything else", signed(g.other), null, " rest"));
+    if (!g.rows.length) notes.push("Nothing grew by more than 500 MB since " + since + ".");
+  } else if (g && d.history_saved !== false) {
+    notes.push("From tomorrow, this shows what grew since today's scan.");
+  }
+  if (d.history_saved === false) notes.push("This scan couldn't be saved, so it can't be compared later.");
+  $("growthTitle").textContent = title;
+  $("growthTitle").hidden = !title;
+  $("growthNote").textContent = notes.join(" ");
+  $("growthNote").hidden = !notes.length;
+}
+
+function growRow(label, delta, action, extra) {
+  return el("div", { class: "grow-row" + (extra || "") }, el("span", { class: "gl", text: label }),
+    el("span", { class: "gd", text: delta }), el("span", { class: "ga" }, action));
+}
+
+function rowWithKey(key) { return S.data.rows.find(r => r.members.some(m => m.key === key)); }
+function canShow(key) {
+  return key.startsWith("segment:") ? S.data.rows.some(r => r.segment === key.slice(8)) : !!rowWithKey(key);
+}
+
+// Bring what grew into view. It never ticks anything.
+function showRow(key) {
+  const seg = key.startsWith("segment:") ? key.slice(8) : null, row = seg ? null : rowWithKey(key);
+  if (!seg && !row) return;
+  S.filter = "all";
+  S.seg = seg;
+  if (row) S.expanded.add(row.group);        // it may be folded away as a small item
+  $("mapnote").hidden = true;
+  renderMap(); renderFilters(); renderGroups();
+  const node = seg ? $("filters") : [...$("groups").querySelectorAll("[data-row]")].find(n => n.dataset.row === row.id);
+  if (!node) return;
+  if (node.scrollIntoView) node.scrollIntoView({ block: seg ? "start" : "center" });
+  if (seg) { $("segchip").focus({ preventScroll: true }); return; }
+  node.tabIndex = -1;
+  node.focus({ preventScroll: true });
+  node.classList.add("flash");
+  setTimeout(() => node.classList.remove("flash"), 2000);
 }
 
 function renderMap() {
@@ -1186,7 +1275,7 @@ function rowEl(g, r, max) {
   if (isTrashMove(r)) size.append(el("span", { class: "totrash", text: "Moves to Trash" }));
   else if (!kept) size.append(el("div", { class: "mini" }, el("div", { style: "width:" + pct.toFixed(1) + "%;background:" + g.color })));
   size.append(el("small", { text: age(r.mtime) }));
-  const row = el("div", { class: "item" },
+  const row = el("div", { class: "item", "data-row": r.id },
     lead,
     el("div", { class: "ico", "aria-hidden": "true", text: ICON[r.category] || "··" }),
     el("div", {},
@@ -1467,14 +1556,18 @@ async function finishJob(job) {
   S.job = null;
   hideModal();
   const data = await scan();
-  const now = data ? data.disk.free : job.free_now;
-  const freed = Math.max(0, now - job.free_before);
+  // The server's own numbers, which History shows too; without them, this scan's.
+  const settled = data && data.settled;
+  const before = settled ? settled.free_before : job.free_before;
+  const now = settled ? settled.free_after : data ? data.disk.free : job.free_now;
+  const freed = settled ? settled.freed : Math.max(0, now - before);
   // A clean that only moved things to the Trash freed nothing: say what it did instead.
   const deleted = job.items.some(i => i.status === "done");
   $("bTitle").textContent = [deleted || !trashed ? "Freed " + human(freed) : null,
     trashed ? "Moved to Trash: " + trashed : null].filter(Boolean).join(" · ");
-  let sub = human(job.free_before) + " → " + human(now) + " free";
+  let sub = human(before) + " → " + human(now) + " free";
   if (expected && freed < expected * 0.5) sub += " · macOS can release space lazily, or a Time Machine local snapshot may still hold it (tmutil listlocalsnapshots /).";
+  if (job.recorded === false) sub += " · This clean couldn't be saved to History.";
   $("bSub").textContent = sub;
   const word = { refused: "Refused: ", cancelled: "Not deleted: ", failed: "Failed: " };
   $("bFail").textContent = problems.map(i => (word[i.status] || "Failed: ") + i.label + " (" + i.message.replace(/^REFUSED: /, "") + ")").join(" · ");
