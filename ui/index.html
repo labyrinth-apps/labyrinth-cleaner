@@ -184,6 +184,43 @@
   .link:hover{color:var(--text);text-decoration-color:currentColor}
   .grew-note{color:var(--muted);font-size:13px;margin-top:6px}
   .grew-foot{margin-top:12px}
+  /* history screen: takes the page's place while it is open; the parts behind it keep working */
+  #app.viewing-history > :not(.top):not(#historyView),#app.viewing-history ~ .action,
+  #app.viewing-history #histBtn,#app.viewing-history #rescan{display:none!important}
+  .hist-head{display:flex;align-items:center;gap:16px;margin-bottom:26px;flex-wrap:wrap}
+  .hist-head h2{margin:0;font:400 26px/1.15 var(--serif);letter-spacing:-.015em}
+  .hist-search{margin-left:auto;width:min(280px,100%);background:transparent;border:1px solid var(--line2);border-radius:3px;color:var(--text);font:13px var(--sans);padding:8px 11px}
+  .hist-search{color-scheme:dark} .hist-search::-webkit-search-cancel-button{filter:grayscale(1)}
+  .hist-search::placeholder{color:var(--dim)}
+  .hist-chart{padding-bottom:26px;margin-bottom:22px;border-bottom:1px solid var(--line)}
+  .hist-chart h3{margin:0;font:400 20px/1.2 var(--serif)}
+  .hist-nums{color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums}
+  .hist-plot{position:relative;height:96px;border-bottom:1px solid var(--line2)}
+  .hist-plot svg{position:absolute;inset:0;width:100%;height:100%;display:block;overflow:visible}
+  .hist-plot path{fill:none;stroke:var(--brass);stroke-width:2;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+  .hist-dot{position:absolute;width:8px;height:8px;margin:-4px 0 0 -4px;border-radius:50%;background:var(--brass);box-shadow:0 0 0 2px var(--ink);pointer-events:none}
+  .hist-cross{position:absolute;top:0;bottom:0;width:1px;background:var(--line2);pointer-events:none}
+  .hist-tip{position:absolute;top:-6px;transform:translate(-50%,-100%);background:var(--raise);border:1px solid var(--line2);border-radius:3px;padding:4px 8px;font-size:12px;white-space:nowrap;pointer-events:none;font-variant-numeric:tabular-nums}
+  .hist-dates{display:flex;justify-content:space-between;color:var(--dim);font-size:11.5px;margin-top:6px}
+  .hc{border-bottom:1px solid var(--line)}
+  .hc-head{display:flex;gap:10px;align-items:baseline;width:100%;background:none;border:0;color:var(--muted);text-align:left;font-size:13px;line-height:1.5;padding:13px 2px;cursor:pointer;font-variant-numeric:tabular-nums}
+  .hc-head:hover{background:rgba(236,229,216,.025);color:var(--text)}
+  .hc-head b{color:var(--text);font-weight:600}
+  .hc-head::before{content:"›";flex:none;width:10px;color:var(--muted);transition:transform .15s}
+  .hc-head[aria-expanded="true"]::before{transform:rotate(90deg)}
+  .hc-warn{color:var(--time)}
+  .hi{display:grid;grid-template-columns:minmax(0,1.5fr) 90px minmax(0,1.2fr);gap:16px;align-items:baseline;padding:9px 2px 9px 22px;border-top:1px solid var(--line);font-size:13px}
+  .hi-name{font-weight:600;overflow-wrap:anywhere}
+  .hi .path{white-space:normal;overflow-wrap:anywhere}
+  .hi-size{text-align:right;font-variant-numeric:tabular-nums;color:var(--muted)}
+  .hi-out{overflow-wrap:anywhere;color:var(--muted)}
+  .hi-out.done{color:var(--safe)} .hi-out.trashed{color:var(--review)} .hi-out.failed{color:var(--check)} .hi-out.refused,.hi-out.unknown{color:var(--time)}
+  .hist-msg{padding:26px 2px;font:italic 15px/1.5 var(--serif);color:var(--muted)}
+  .hist-msg .ghost{margin-left:14px;font-style:normal}
+  .hist-foot{display:flex;gap:12px 20px;align-items:center;flex-wrap:wrap;margin-top:22px;color:var(--muted);font-size:12.5px}
+  .hist-foot .ghost{margin-left:auto}
+  .hist-confirm{margin-top:14px;padding:16px 18px;border:1px solid rgba(217,135,114,.35);border-radius:3px;font-size:13px}
+  .hist-confirm .mfoot{margin-top:14px}
   .item.flash{background:rgba(212,162,76,.16);box-shadow:inset 2px 0 0 var(--brass)}
 
   /* filters */
@@ -323,6 +360,9 @@
     .action .primary{width:100%;margin-left:0}
     .ghead .gtotal{margin-left:0}
     .top .sub{font-size:11px}
+    .hi{grid-template-columns:minmax(0,1fr) auto;padding-left:14px} .hi-out{grid-column:1 / -1}
+    .hist-search{margin-left:0;width:100%}
+    .hist-foot .ghost{margin-left:0}
   }
   @media (prefers-reduced-motion:reduce){
     .st.running{animation-duration:3s}
@@ -439,9 +479,36 @@
     <div class="logo" aria-hidden="true"><svg viewBox="8 8 84 84" fill="none"><defs><radialGradient id="logoLamp" cx="50%" cy="42%" r="62%"><stop offset="0%" stop-color="#1f1d1b"/><stop offset="100%" stop-color="#121110"/></radialGradient></defs><rect x="9.8" y="9.8" width="80.4" height="80.4" rx="18.5" fill="url(#logoLamp)" stroke="rgba(236,229,216,.18)" stroke-width="1.3"/><path d="M82.72 57.62A33.59 33.59 0 0 1 37.67 81.25M33.99 79.53A33.59 33.59 0 1 1 83.35 54.03" stroke="rgba(236,229,216,.84)" stroke-width="2.5" stroke-linecap="round"/><path d="M41.53 44.40A10.16 10.16 0 1 1 40.02 48.14M64.98 40.08A17.97 17.97 0 0 1 45.60 67.42M42.17 66.17A17.97 17.97 0 1 1 62.37 36.97M52.67 75.64A25.78 25.78 0 0 1 24.83 55.59M24.27 51.57A25.78 25.78 0 1 1 56.26 75.01M72.33 62.89L79.09 66.80M56.15 66.89L58.82 74.23" stroke="rgba(236,229,216,.66)" stroke-width="2.4" stroke-linecap="round"/><path d="M33.49 85.40L37.45 76.91A29.69 29.69 0 0 1 20.60 54.13L28.34 53.04A21.88 21.88 0 0 1 66.76 35.94L60.77 40.96A14.06 14.06 0 0 0 36.96 44.73L50.00 50.00" stroke="#d4a24c" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="50" cy="50" r="3.4" fill="#d4a24c"/></svg></div>
     <div><h1>Labyrinth Cleaner</h1><div class="sub" id="sub">Scanning…</div></div>
     <div class="grow"></div>
+    <button class="ghost" id="histBtn">History</button>
     <button class="ghost" id="rescan" disabled>↻ Scan again</button>
   </div>
   <div class="warnings" id="warnings" hidden></div>
+
+  <section id="historyView" aria-labelledby="histTitle" hidden>
+    <div class="hist-head">
+      <button class="ghost" id="histBack">‹ Back</button>
+      <h2 id="histTitle">History</h2>
+      <input class="hist-search" id="histSearch" type="search" placeholder="Search by name or path" aria-label="Search history by name or path" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="hist-chart" id="histChart" hidden>
+      <div class="maphead"><h3>Free space</h3><span class="hist-nums" id="histNums"></span></div>
+      <div class="hist-plot" id="histPlot">
+        <svg id="histSvg" viewBox="0 0 100 100" preserveAspectRatio="none" role="img"></svg>
+        <div id="histMarks" aria-hidden="true"></div>
+        <div class="hist-cross" id="histCross" hidden></div>
+        <div class="hist-tip" id="histTip" hidden></div>
+      </div>
+      <div class="hist-dates" aria-hidden="true"><span id="histFrom"></span><span id="histTo"></span></div>
+    </div>
+    <div id="histList" aria-live="polite"></div>
+    <div class="hist-foot"><span>Kept on this Mac only, with the names and paths of what was cleaned.</span>
+      <button class="ghost" id="histClear">Clear history…</button></div>
+    <div class="hist-confirm" id="histConfirm" role="group" aria-label="Clear history" hidden>
+      Clear history? This removes the record of past cleans and scans. It doesn't delete or restore any files.
+      <div class="ferr" id="histErr" role="alert" hidden></div>
+      <div class="mfoot"><button class="ghost" id="histNo">Cancel</button><button class="danger" id="histYes">Clear history</button></div>
+    </div>
+  </section>
 
   <div class="banner" id="banner" hidden>
     <div><b id="bTitle"></b><div class="bsub" id="bSub"></div><div class="bfail" id="bFail"></div></div>
@@ -1575,6 +1642,169 @@ async function finishJob(job) {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
+// ---------------------------------------------------------------- history
+const H = { data: null, query: "", open: new Set(), from: null, timer: null, shown: false };
+const SOURCE = { app: "App", page: "Browser page", cli: "Command line" };
+
+async function openHistory(from) {
+  H.from = from || $("histBtn");
+  H.query = "";
+  H.open.clear();
+  H.shown = true;
+  $("histSearch").value = "";
+  $("histConfirm").hidden = true;
+  $("app").classList.add("viewing-history");
+  $("historyView").hidden = false;
+  window.scrollTo({ top: 0 });
+  $("histBack").focus();
+  if (!H.data) historyMessage("Loading history…");
+  await loadHistory();
+}
+
+function closeHistory() {
+  H.shown = false;
+  clearTimeout(H.timer);
+  $("historyView").hidden = true;
+  $("app").classList.remove("viewing-history");
+  if (H.from) H.from.focus();
+}
+
+async function loadHistory() {
+  let res = null;
+  try { res = await api("GET", "/api/history"); } catch (e) { /* shown below */ }
+  if (!H.shown) return;
+  if (!res || res.status !== 200 || !res.data) {
+    H.data = null;
+    $("histChart").hidden = true;
+    historyMessage("Couldn't load history.", el("button", { class: "ghost", text: "Try again", onclick: loadHistory }));
+    return;
+  }
+  H.data = res.data;
+  renderHistory(H.data, H.query);
+  clearTimeout(H.timer);
+  if (H.data.cleans.some(c => c.state === "running")) H.timer = setTimeout(loadHistory, 2000);
+}
+
+function historyMessage(text, action) {
+  clear($("histList"));
+  $("histList").append(el("div", { class: "hist-msg" }, el("span", { text }), action));
+}
+
+function renderHistory(d, query) {
+  drawFreeChart(d.chart);
+  const q = query.trim().toLowerCase(), list = $("histList");
+  const hit = i => [i.label, i.path, i.deletes].some(t => t && String(t).toLowerCase().includes(q));
+  const found = d.cleans.map(c => [c, q ? c.items.filter(hit) : c.items]).filter(([, items]) => !q || items.length);
+  $("histClear").disabled = !d.cleans.length && !d.chart.length;
+  if (!found.length) {
+    return historyMessage(!q ? "No cleans yet. What you clean from now on is listed here."
+      : "No record of this. " + (d.since ? "History starts on " + dayText(d.since, true) + "." : "History is empty."));
+  }
+  clear(list);
+  for (const [c, items] of found) list.append(cleanEl(c, items, !!q || H.open.has(c.id)));
+}
+
+function cleanEl(c, items, open) {
+  const n = s => c.items.filter(i => i.status === s).length, d = new Date(c.t * 1000);
+  const counts = [["done", " deleted"], ["trashed", " to Trash"], ["refused", " refused"], ["failed", " failed"], ["cancelled", " not deleted"]]
+    .filter(([s]) => n(s)).map(([s, word]) => n(s) + word);
+  if (c.state === "interrupted" && n(null)) counts.push(n(null) + " not known");
+  const state = c.state === "running" ? "In progress" : c.state === "interrupted" ? "Interrupted" : null;
+  const when = dayText(c.t) + ", " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+  // A clean that only moved things to the Trash freed nothing yet: no "freed 0 B".
+  const parts = [SOURCE[c.source] || null, state ? el("span", { class: "hc-warn", text: state }) : n("done") && c.freed !== null ? "freed " + human(c.freed) : null,
+    counts.join(", ") || null].filter(Boolean);
+  const head = el("button", { class: "hc-head", type: "button", "aria-expanded": open ? "true" : "false", onclick: () => {
+    H.open.has(c.id) ? H.open.delete(c.id) : H.open.add(c.id);
+    renderHistory(H.data, H.query);
+    const again = [...$("histList").querySelectorAll(".hc-head")].find(b => b.dataset.id === c.id);
+    if (again) again.focus({ preventScroll: true });
+  }, "data-id": c.id }, el("span", {}, el("b", { text: when }), ...parts.flatMap(p => [" · ", p])));
+  return el("div", { class: "hc" }, head, ...(open ? items.map(i => historyItem(c, i)) : []));
+}
+
+function historyItem(c, i) {
+  const where = i.deletes || i.path || "";
+  const out = el("div", { class: "hi-out " + (i.status || (c.state === "running" ? "" : "unknown")) });
+  setCodeText(out, outcomeText(c, i));           // Homebrew's messages carry `commands`
+  return el("div", { class: "hi" },
+    el("div", {}, el("div", { class: "hi-name", text: i.label }), where ? el("div", { class: "path", text: where }) : null),
+    el("div", { class: "hi-size", text: sizeText(i) }),
+    out);
+}
+
+function outcomeText(c, i) {
+  const msg = (i.message || "").replace(/^REFUSED: /, "");
+  switch (i.status) {
+    case "done": return "Deleted" + (msg ? " · " + msg : "");
+    case "trashed": return "Moved to Trash";
+    case "refused": return "Refused: " + msg;
+    case "failed": return "Failed: " + msg + (i.kind === "path" || i.kind === "paths" ? (/[.!?]$/.test(msg) ? "" : ".") + " It may be partly deleted." : "");
+    case "cancelled": return "Not deleted: stopped before this one";
+    default: return c.state === "running" ? "Waiting" : "Not known: the app stopped before this was recorded";
+  }
+}
+
+// Free space over time: one line from 0, with the lowest and the latest day marked.
+function drawFreeChart(points) {
+  $("histChart").hidden = points.length < 3;
+  if (points.length < 3) return;
+  const first = points[0], last = points[points.length - 1];
+  const low = points.reduce((a, p) => p.free < a.free ? p : a);
+  const top = Math.max(...points.map(p => p.free)) * 1.08 || 1, span = last.t - first.t || 1;
+  const x = p => (p.t - first.t) / span * 100, y = p => 100 - p.free / top * 100;
+  const svg = $("histSvg");
+  clear(svg);
+  svgEl(svg, "path", { d: "M" + points.map(p => x(p).toFixed(2) + " " + y(p).toFixed(2)).join("L") });
+  clear($("histMarks"));
+  for (const p of new Set([low, last])) $("histMarks").append(el("div", { class: "hist-dot", style: "left:" + x(p) + "%;top:" + y(p) + "%" }));
+  const lowText = "Lowest " + human(low.free) + " on " + dayText(low.t), lastText = "Latest " + human(last.free);
+  $("histNums").textContent = lowText + " · " + lastText;
+  $("histFrom").textContent = dayText(first.t);
+  $("histTo").textContent = dayText(last.t);
+  svg.setAttribute("aria-label", "Free space from " + dayText(first.t) + " to " + dayText(last.t) + ". " + lowText + ". " + lastText + ".");
+  $("histPlot").onpointermove = e => {
+    const box = $("histPlot").getBoundingClientRect(), at = (e.clientX - box.left) / box.width * 100;
+    const p = points.reduce((a, b) => Math.abs(x(b) - at) < Math.abs(x(a) - at) ? b : a);
+    $("histCross").style.left = x(p) + "%";
+    $("histTip").style.left = Math.min(92, Math.max(8, x(p))) + "%";
+    $("histTip").textContent = dayText(p.t) + ": " + human(p.free) + " free";
+    $("histCross").hidden = $("histTip").hidden = false;
+  };
+  $("histPlot").onpointerleave = () => { $("histCross").hidden = $("histTip").hidden = true; };
+}
+
+function askClear(open) {
+  $("histErr").hidden = true;
+  $("histConfirm").hidden = !open;
+  (open ? $("histNo") : $("histClear")).focus();
+}
+
+async function clearHistory() {
+  $("histErr").hidden = true;
+  $("histYes").disabled = true;
+  let res = null;
+  try { res = await api("POST", "/api/history/clear", {}); } catch (e) { /* shown below */ }
+  $("histYes").disabled = false;
+  if (!res || res.status !== 200) {
+    $("histErr").textContent = (res && res.data && res.data.error) || "Couldn't clear history.";
+    $("histErr").hidden = false;
+    return;
+  }
+  $("histConfirm").hidden = true;
+  H.shown = true;
+  $("histBack").focus();
+  await loadHistory();
+}
+
+$("histBtn").addEventListener("click", () => openHistory($("histBtn")));
+$("growthHistory").addEventListener("click", () => openHistory($("growthHistory")));
+$("histBack").addEventListener("click", closeHistory);
+$("histSearch").addEventListener("input", () => { H.query = $("histSearch").value; if (H.data) renderHistory(H.data, H.query); });
+$("histClear").addEventListener("click", () => askClear(true));
+$("histNo").addEventListener("click", () => askClear(false));
+$("histYes").addEventListener("click", clearHistory);
+
 // ---------------------------------------------------------------- project folders
 function tildePath(p) {
   const home = S.data ? S.data.home : "";
@@ -1637,7 +1867,10 @@ $("review").addEventListener("click", openModal);
 $("mCancel").addEventListener("click", closeModal);
 $("mDelete").addEventListener("click", doDelete);
 $("scrim").addEventListener("click", e => { if (e.target === $("scrim")) closeModal(); });
-document.addEventListener("keydown", e => { if (e.key === "Escape") closeModal(); else trapTab(e); });
+document.addEventListener("keydown", e => { if (e.key !== "Escape") return trapTab(e);
+  if (!H.shown) return closeModal();
+  if (!$("histConfirm").hidden) askClear(false); else closeHistory();
+});
 for (const c of $("filters").querySelectorAll(".chip[data-f]")) c.addEventListener("click", () => setFilter(c.dataset.f));
 for (const t of $("tiers").children) t.addEventListener("click", () => setFilter(t.dataset.g));
 $("segchip").addEventListener("click", () => { S.seg = null; renderMap(); renderFilters(); renderGroups(); });
@@ -1844,7 +2077,7 @@ async function start() {
   } catch (e) { /* no settings: just scan */ }
   if (!welcome) return scan();
   $("sub").textContent = "Welcome";
-  $("rescan").hidden = true;
+  $("rescan").hidden = $("histBtn").hidden = true;
   showWelcome(disk);
 }
 $("welcomeGo").addEventListener("click", async () => {
@@ -1856,7 +2089,7 @@ $("welcomeGo").addEventListener("click", async () => {
   $("welcome").classList.add("lw-out");
   if (!matchMedia("(prefers-reduced-motion: reduce)").matches) await new Promise(r => setTimeout(r, 220));
   $("welcome").hidden = true;
-  $("rescan").hidden = false;
+  $("rescan").hidden = $("histBtn").hidden = false;
   scan();
 });
 

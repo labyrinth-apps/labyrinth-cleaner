@@ -130,5 +130,140 @@ class GrowthCardTests(PageCase):
         self.assertIn("This clean couldn't be saved to History.", got["fallback"][1])
 
 
+
+class HistoryScreenTests(PageCase):
+    SETUP = """
+      document.createElementNS = (_, t) => new Node(t);
+      const it = (label, status, extra) => Object.assign({ key: label, category: "Cache", label, path: "/h/x/" + label, deletes: "~/x/" + label,
+        kind: "path", size: 2 * GB, upper_bound: false, status, message: "" }, extra);
+      const clean = extra => Object.assign({ id: "c1", t: at(YEAR, 1, 21, 14, 2), source: "app", state: "done", freed: 31.2 * GB, items: [
+        it("DerivedData", "done"), it("npm", "done"), it("Old.dmg", "trashed", { kind: "trash" })] }, extra);
+      const point = n => ({ t: at(YEAR, 1, n), free: n * GB, total: 100 * GB });
+      const data = extra => Object.assign({ cleans: [clean()], chart: [], since: at(2026, 12, 25), folder: "~/L" }, extra);
+      const heads = () => find($("histList"), cls("hc-head")).map(textOf);
+      const items = () => find($("histList"), cls("hi")).map(r => [textOf(find(r, cls("hi-name"))[0]), textOf(find(r, cls("hi-out"))[0])]);
+    """
+
+    def js(self, body):
+        return self.run_js(self.SETUP + body)
+
+    def test_clean_lines(self):
+        got = self.js("""
+          const line = extra => { renderHistory(data({ cleans: [clean(extra)] }), ""); return heads()[0]; };
+          out.done = line({});
+          out.page = line({ source: "page" }); out.cli = line({ source: "cli" });
+          out.mixed = line({ items: [it("a", "done"), it("b", "refused"), it("c", "failed"), it("d", "cancelled")] });
+          out.trash = line({ freed: 0, items: [it("a", "trashed")] });
+          out.running = line({ state: "running", freed: null, items: [it("a", "done"), it("b", null)] });
+          out.cut = line({ state: "interrupted", freed: null, items: [it("a", "done"), it("b", null)] });
+        """)
+        self.assertEqual(got["done"], "21 Jan, 14:02 · App · freed 31.2 GB · 2 deleted, 1 to Trash")
+        self.assertIn(" · Browser page · ", got["page"])
+        self.assertIn(" · Command line · ", got["cli"])
+        self.assertTrue(got["mixed"].endswith("1 deleted, 1 refused, 1 failed, 1 not deleted"), got["mixed"])
+        self.assertEqual(got["trash"], "21 Jan, 14:02 · App · 1 to Trash")
+        self.assertEqual(got["running"], "21 Jan, 14:02 · App · In progress · 1 deleted")
+        self.assertEqual(got["cut"], "21 Jan, 14:02 · App · Interrupted · 1 deleted, 1 not known")
+
+    def test_outcomes(self):
+        got = self.js("""
+          H.open.add("c1");
+          const items_ = [it("a", "done"), it("b", "trashed"), it("c", "refused", { message: "REFUSED: in use" }),
+            it("d", "failed", { message: "Permission denied" }), it("e", "failed", { kind: "docker", message: "no answer" }), it("f", "cancelled"), it("g", null)];
+          renderHistory(data({ cleans: [clean({ state: "interrupted", freed: null, items: items_ })] }), "");
+          out.cut = items();
+          renderHistory(data({ cleans: [clean({ state: "running", freed: null, items: [it("g", null)] })] }), "");
+          out.running = items();
+        """)
+        self.assertEqual(got["cut"], [
+            ["a", "Deleted"], ["b", "Moved to Trash"], ["c", "Refused: in use"],
+            ["d", "Failed: Permission denied. It may be partly deleted."], ["e", "Failed: no answer"],
+            ["f", "Not deleted: stopped before this one"],
+            ["g", "Not known: the app stopped before this was recorded"]])
+        self.assertEqual(got["running"], [["g", "Waiting"]])
+
+    def test_items_show_only_when_open(self):
+        got = self.js("""
+          renderHistory(data(), ""); out.closed = items().length;
+          const head = find($("histList"), cls("hc-head"))[0];
+          out.before = head.attrs["aria-expanded"];
+          H.data = data(); head.handlers.click();
+          out.opened = items().length; out.after = find($("histList"), cls("hc-head"))[0].attrs["aria-expanded"];
+        """)
+        self.assertEqual(got, {"closed": 0, "before": "false", "opened": 3, "after": "true"})
+
+    def test_search(self):
+        got = self.js("""
+          const two = data({ cleans: [clean(), clean({ id: "c2", items: [it("x", "done", { path: "/h/Deep/Folder", deletes: "" })] })] });
+          renderHistory(two, "deriveddata"); out.label = [heads().length, items().map(i => i[0])];
+          renderHistory(two, "deep/fold"); out.path = [heads().length, items().map(i => i[0])];
+          renderHistory(two, "~/x/npm"); out.deletes = items().map(i => i[0]);
+          renderHistory(two, "zzz"); out.none = textOf($("histList"));
+          renderHistory(data({ cleans: [], since: null }), "zzz"); out.empty_search = textOf($("histList"));
+          renderHistory(data({ cleans: [] }), ""); out.empty = textOf($("histList"));
+        """)
+        self.assertEqual(got["label"], [1, ["DerivedData"]])
+        self.assertEqual(got["path"], [1, ["x"]])
+        self.assertEqual(got["deletes"], ["npm"])
+        self.assertEqual(got["none"], "No record of this. History starts on 25 Dec 2026.")
+        self.assertEqual(got["empty_search"], "No record of this. History is empty.")
+        self.assertEqual(got["empty"], "No cleans yet. What you clean from now on is listed here.")
+
+    def test_chart(self):
+        got = self.js("""
+          renderHistory(data({ chart: [point(1), point(2)] }), ""); out.two = $("histChart").hidden;
+          renderHistory(data({ chart: [point(9), point(4), point(12)].sort((a, b) => a.t - b.t).map((p, i) => i === 1 ? { ...p, free: 2 * GB } : p) }), "");
+          out.three = $("histChart").hidden;
+          out.label = $("histSvg").attrs["aria-label"];
+          out.dates = [textOf($("histFrom")), textOf($("histTo"))];
+          out.nums = textOf($("histNums"));
+        """)
+        self.assertEqual((got["two"], got["three"]), (True, False))
+        self.assertEqual(got["dates"], ["4 Jan", "12 Jan"])
+        self.assertEqual(got["nums"], "Lowest 2.0 GB on 9 Jan · Latest 12.0 GB")
+        self.assertEqual(got["label"], "Free space from 4 Jan to 12 Jan. Lowest 2.0 GB on 9 Jan. Latest 12.0 GB.")
+
+    def test_clear_asks_first(self):
+        got = self.js("""
+          const calls = []; let answer = { status: 409, data: { error: "A clean is running. Try again when it has finished." } };
+          api = async (m, p) => { calls.push(m + " " + p); return m === "POST" ? answer : { status: 200, data: data({ cleans: [] }) }; };
+          $("histClear").handlers.click();
+          out.asked = [calls.length, $("histConfirm").hidden];
+          $("histNo").handlers.click();
+          out.cancelled = [calls.length, $("histConfirm").hidden];
+          $("histClear").handlers.click();
+          await $("histYes").handlers.click();
+          out.busy = [calls.splice(0), $("histErr").hidden, textOf($("histErr"))];
+          answer = { status: 200, data: { ok: true } };
+          await $("histYes").handlers.click();
+          out.ok = [calls, $("histErr").hidden, $("histConfirm").hidden];
+        """)
+        self.assertEqual(got["asked"], [0, False])
+        self.assertEqual(got["cancelled"], [0, True])
+        self.assertEqual(got["busy"], [["POST /api/history/clear"], False,
+                                       "A clean is running. Try again when it has finished."])
+        self.assertEqual(got["ok"], [["POST /api/history/clear", "GET /api/history"], True, True])
+
+    def test_open_load_error_and_close(self):
+        got = self.js("""
+          api = async () => ({ status: 500, data: null });
+          await openHistory();
+          out.open = [$("historyView").hidden, $("app").classList.contains("viewing-history"), textOf($("histList"))];
+          closeHistory();
+          out.closed = [$("historyView").hidden, $("app").classList.contains("viewing-history")];
+        """)
+        self.assertEqual(got["open"], [False, True, "Couldn't load history.Try again"])
+        self.assertEqual(got["closed"], [True, False])
+
+    def test_names_stay_text(self):
+        got = self.js("""
+          H.open.add("c1");
+          renderHistory(data({ cleans: [clean({ items: [it("<img src=x>", "refused", { message: "<b>x</b>" })] })] }), "");
+          out.items = items(); out.tags = find($("histList"), x => x.tag === "img" || x.tag === "b" && textOf(x) === "x").length;
+        """)
+        self.assertEqual(got["items"], [["<img src=x>", "Refused: <b>x</b>"]])
+        self.assertEqual(got["tags"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
