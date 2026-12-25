@@ -556,6 +556,12 @@ def _tools():
     return devclean_tools
 
 
+def _pkgcaches():
+    """devclean_pkgcaches, imported on first use (it imports this module)."""
+    import devclean_pkgcaches
+    return devclean_pkgcaches
+
+
 def _brew():
     """devclean_brew, imported on first use (it imports this module)."""
     import devclean_brew
@@ -647,6 +653,8 @@ class Env:
     find_tool: Callable[[str], Optional[str]] = lambda name: None
     # Runs a tool's own clean command (never the general runner); None = no tools can run.
     tool_runner: Optional[Callable] = None
+    # The conda installation folders on this Mac.
+    find_conda: Callable[[], list] = lambda: []
     # path -> {"last_used": float|None, "size": int|None, "archs": list|None}; missing = unknown.
     app_metadata: Callable[[list], dict] = lambda paths: {}
     apple_silicon: Callable[[], bool] = lambda: False
@@ -668,7 +676,8 @@ class Env:
                    active_developer_dir=_real_active_developer_dir,
                    running_avds=_real_running_avds,
                    docker=subprocess.run if shutil.which("docker") else None,
-                   find_tool=lambda n: _tools().find_tool(n, home), tool_runner=subprocess.run)
+                   find_tool=lambda n: _tools().find_tool(n, home), tool_runner=subprocess.run,
+                   find_conda=lambda: _pkgcaches().find_conda(home))
 
     @classmethod
     def fake(cls, **overrides) -> "Env":
@@ -1492,6 +1501,8 @@ def cost_for(it: Item) -> tuple:
         return "", it.note
     if it.key in FIXED_COSTS:
         return FIXED_COSTS[it.key]
+    if _pkgcaches().owns(it):
+        return _pkgcaches().cost(it)
     # Chosen by key before any category branch: devtools' "Android" rows aren't system images.
     if _devtools().owns(it):
         return _devtools().cost(it)
@@ -1541,6 +1552,8 @@ def cost_for(it: Item) -> tuple:
         return _browsers().cost(it)
     if it.key.startswith("appcache:"):
         g = _general()
+        if it.meta.get("app_cost"):
+            return it.meta["app_cost"]
         return ("SLOWER", g.BROWSER_CACHE_COST) if it.meta.get("browser") else ("NO COST", g.CACHE_COST)
     if it.key.startswith("log:"):
         return "NO COST", _general().LOG_COST
@@ -1584,6 +1597,8 @@ def explain_for(it: Item, home: Optional[str] = None) -> tuple:
         deletes = tilde(it.path, home) if it.kind in ("path", "trash", "finder-trash") else (it.command or "")
     if _devtools().owns(it):
         restore = _devtools().restore(it)
+    elif _pkgcaches().owns(it):
+        restore = _pkgcaches().restore(it)
     elif it.kind in ("trash", "finder-trash"):
         restore = (DOWNLOAD_RESTORE if it.key.startswith(("download:", "app:", "modelfile:"))
                    else TRASH_RESTORE)
@@ -1807,6 +1822,10 @@ def _unreadable_parents(cfg: Config) -> set:
         (cfg.gradle_caches, ("gradle:", "gradle-modules")),
         (cfg.p(".gradle/wrapper/dists"), ("gradlewrap:",)),
         (cfg.p(".gradle/jdks"), ("gradlejdk:", "gradle-jdk-archives")),
+        (cfg.p(".bun/install/cache"), ("bun-cache",)),
+        (cfg.p(".cargo/registry/cache"), ("cargo-cache",)),
+        (cfg.p(".yarn/berry/cache"), ("yarn-cache",)),
+        (cfg.p("go/pkg/mod"), ("gomod-cache",)),
         (cfg.p(".pub-cache"), ("pubcache",)),
         (cfg.p(".dartServer"), ("dartserver",)),
         (cfg.p("fvm/versions"), ("fvm:",)),
@@ -1846,6 +1865,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     sim, env = resolve_providers(cfg, sim, env)
     xr = (xcode_check or env.xcode_running)()
     items, project_warnings, unmeasured = [], [], set()
+    conda = _pkgcaches().start_conda(cfg, env) if measure else None    # slow: alongside the rest
     # Model findings ride on the project walk (no second walk); Hugging Face items carry
     # their size already, so size_of below skips them.
     mf = _models().Finder(cfg, env)
@@ -1911,6 +1931,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
     brew_items, brew_bytes = _brew().scan_brew(cfg, env, warnings, unmeasured=unmeasured)
     items += brew_items
     items += _tools().scan_tools(cfg, env)
+    items += _pkgcaches().scan(cfg, env, conda, unmeasured)
     items += scan_info(cfg)
     emit("apps", "done", count=len(items) - n0, found_items=len(items))
 
@@ -1930,7 +1951,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
             had_size = it.size is not None
             if not had_size and not all(map(_listable, _sized_folders(it))):
                 unmeasured.add(it.key)      # du quietly reports 0 for a folder it can't read
-            if (it.kind in ("path", "info", "simdevice", "trash", "tool") and it.path and it.size is None
+            if (it.kind in ("path", "info", "simdevice", "trash", "tool", "pkgtool") and it.path and it.size is None
                     and not it.key.startswith(("app:", "brew:"))
                     and os.path.isdir(it.path)):
                 it.size = du_bytes(it.path)
@@ -2109,6 +2130,9 @@ def validate_path(path: str, cfg: Config) -> str:
     # targets, after the ~/Documents refusal (an SDK linked into ~/Documents is refused).
     if _devtools().allowed_path(real, cfg):
         return real
+    # 4e4. The Bun, Cargo and Yarn download folders, exactly
+    if _pkgcaches().allowed_path(real, cfg):
+        return real
     # 4f. Chromium browsers: only the exact model and cache folder names, never through a
     # symlink, never in System Profile or Guest Profile. (Running browsers: validate_item's
     # rescan.)
@@ -2206,6 +2230,11 @@ RESCANNERS = {
     "modelfile:": lambda key, cfg, sim, env, now: _models().rescan(key, cfg, env),
     # A package's gate reads `info` only: a slow `cleanup -n` must not refuse every package.
     "tool:": lambda key, cfg, sim, env, now: _tools().scan_tools(cfg, env),
+    "bun-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
+    "cargo-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
+    "yarn-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
+    "gomod-cache": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
+    "conda:": lambda key, cfg, sim, env, now: _pkgcaches().rescan(key, cfg, env),
     "brew:pkg:": lambda key, cfg, sim, env, now: _brew().scan_brew(cfg, env, [], sizes=False,
                                                                    full=False)[0],
     "brew:": lambda key, cfg, sim, env, now: _brew().scan_brew(cfg, env, [], sizes=False)[0],
@@ -2436,6 +2465,9 @@ def validate_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
     if it.kind == "tool":
         _tools().validate(it, fresh, env)
         return
+    if it.kind == "pkgtool":
+        _pkgcaches().validate(it, cfg, env)
+        return
     raise UnsafeTarget(f"unknown item kind {it.kind}")
 
 
@@ -2573,6 +2605,12 @@ def execute_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
             return False, f"REFUSED: fixture mode never runs {name}"
         if env.tool_runner is None:
             return False, f"REFUSED: {name} is not available"
+    if it.kind == "pkgtool":
+        # Go and conda likewise.
+        if runner is fixture_runner:
+            return False, "REFUSED: fixture mode never runs go or conda"
+        if env.tool_runner is None:
+            return False, f"REFUSED: {it.label} can't be cleaned here"
     if it.kind == "brew":
         # Homebrew only ever runs through env.brew (via run_item), never the general runner.
         if runner is fixture_runner:
@@ -2587,6 +2625,8 @@ def execute_item(it: Item, cfg: Config, sim: Optional[SimctlProvider] = None,
         return _brew().run_item(it, env)
     if it.kind == "tool":
         return _tools().run_item(it, env, cfg.home)
+    if it.kind == "pkgtool":
+        return _pkgcaches().run_item(it, cfg, env)
     if it.kind == "trash":
         argv = [helper, "--home", cfg.home, it.path]
     else:
