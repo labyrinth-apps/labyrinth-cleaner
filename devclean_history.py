@@ -92,6 +92,11 @@ class CleanRecord:
         self._write(ev="end", t=self._history.clock(), free_after=free_after)
         self._release()
 
+    def abandon(self) -> None:
+        """Give up on the record: it reads as interrupted, and nothing waits for it."""
+        self.ok = False
+        self._release()
+
     def _release(self) -> None:
         fd, self._fd = self._fd, None
         if fd is not None:

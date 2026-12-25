@@ -104,6 +104,17 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(self.rows([], new, new_kw=kw), [])
         self.assertEqual(len(self.rows([], new, old_kw=kw, new_kw=kw)), 1)
 
+    def test_renamed_project_is_not_growth(self):
+        old = [it("web:a", 5, "Web", ROOT + "/a/node_modules")]
+        self.assertEqual(self.rows(old, [it("web:b", 5.1, "Web", ROOT + "/b/node_modules")]), [])
+        # Only the difference counts, and one gone item excuses one new item.
+        rows = self.rows([it("web:a", 20, "Web")], [it("web:b", 21, "Web"), it("web:c", 20.5, "Web")])
+        self.assertEqual([(r["key"], r["new"]) for r in rows], [("web:b", True), ("web:c", False)])
+        self.assertEqual(rows[1]["delta"], GB // 2)
+        # Another category, or a very different size, is something else.
+        self.assertEqual(len(self.rows(old, [it("hfmodel:b", 5, "AI models")])), 1)
+        self.assertEqual(len(self.rows(old, [it("web:b", 9, "Web")])), 1)
+
     def test_unmeasured_skipped(self):
         old, new = [it("browser:c:caches", 1, "Browser")], [it("browser:c:caches", 9, "Browser")]
         for entry in ("Browser", "browser:c:caches", "browser:c:"):

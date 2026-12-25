@@ -127,5 +127,21 @@ class UnmeasuredTests(unittest.TestCase):
         self.assertEqual(self.unmeasured(), {"downloads", "npm-cache"})
 
 
+    def test_unreadable_parent_folders(self):
+        for rel, want in ((".cache/huggingface/hub", {"hfmodel:"}),
+                          (".cache/huggingface", {"hfmodel:", "dotcache:huggingface"}),
+                          (".cache", {"hfmodel:", "dotcache:", "dotcache:huggingface"}),
+                          ("Library/Application Support/MobileSync", {"ios-backups"}),
+                          ("Library/Developer/Xcode/Archives", {"archive:"}),
+                          ("fvm/versions", {"fvm:"})):
+            path = self.deny(rel)
+            try:
+                got = self.unmeasured()
+            finally:
+                os.chmod(path, 0o700)
+            self.assertLessEqual(want, got, rel)
+        self.assertEqual(self.unmeasured(), set())
+
+
 if __name__ == "__main__":
     unittest.main()

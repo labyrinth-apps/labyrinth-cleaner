@@ -1784,6 +1784,37 @@ def _sized_folders(it: Item) -> list:
     return [p for p in paths if os.path.isdir(p)]
 
 
+def _unreadable_parents(cfg: Config) -> set:
+    """Entries for ScanResult.unmeasured: what isn't listed because the folder it would be in
+    can't be read. A scanner finds nothing there, which must not read as "nothing is there"."""
+    sdk = cfg.android_sdk
+    places = [(cfg.p(rel), (key,)) for key, _, rel, _, _ in cfg.fixed_targets] + [
+        (cfg.p(".cache"), ("dotcache:",)),
+        (cfg.p(".cache/huggingface"), ("dotcache:huggingface",)),
+        (cfg.p(".cache/huggingface/hub"), ("hfmodel:",)),
+        (cfg.p("Library/Application Support/MobileSync/Backup"), ("ios-backups",)),
+        (cfg.p("Library/Developer/Xcode/Archives"), ("archive:",)),
+        (cfg.gradle_caches, ("gradle:", "gradle-modules")),
+        (cfg.p(".gradle/wrapper/dists"), ("gradlewrap:",)),
+        (cfg.p(".gradle/jdks"), ("gradlejdk:", "gradle-jdk-archives")),
+        (cfg.p(".pub-cache"), ("pubcache",)),
+        (cfg.p(".dartServer"), ("dartserver",)),
+        (cfg.p("fvm/versions"), ("fvm:",)),
+        (cfg.avd_dir, ("avdsnap:", "avdwipe:")),
+        (os.path.join(sdk, "system-images"), ("android:",)),
+        (os.path.join(sdk, "ndk"), ("ndk:",))]
+    found = set()
+    for path, entries in places:
+        try:
+            with os.scandir(path):
+                pass
+        except PermissionError:
+            found.update(entries)
+        except OSError:
+            pass                        # not there: really nothing
+    return found
+
+
 def _listable(path: str) -> bool:
     try:
         with os.scandir(path):
@@ -1943,6 +1974,7 @@ def scan(cfg: Config, sim: Optional[SimctlProvider] = None,
             if changed[d] is not None:
                 it.stale_days = max(0, int((now - changed[d]) // 86400))
 
+    unmeasured |= _unreadable_parents(cfg)
     items.sort(key=lambda i: (TIER_ORDER[i.tier], i.category, -(i.size or 0)))
     du = shutil.disk_usage(cfg.home)
     return ScanResult(items=items, warnings=warnings, free_bytes=free_space(cfg.home),

@@ -244,6 +244,17 @@ class HistoryScreenTests(PageCase):
                                        "A clean is running. Try again when it has finished."])
         self.assertEqual(got["ok"], [["POST /api/history/clear", "GET /api/history"], True, True])
 
+    def test_back_while_clearing_leaves_history_closed(self):
+        got = self.js("""
+          api = async () => ({ status: 200, data: data() });
+          await openHistory();
+          let release; api = m => m === "POST" ? new Promise(r => { release = r; }) : Promise.resolve({ status: 200, data: data() });
+          const done = $("histYes").handlers.click();
+          closeHistory(); release({ status: 200, data: { ok: true } }); await done;
+          out.shown = H.shown;
+        """)
+        self.assertIs(got["shown"], False)
+
     def test_open_load_error_and_close(self):
         got = self.js("""
           api = async () => ({ status: 500, data: null });

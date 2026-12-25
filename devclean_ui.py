@@ -18,7 +18,6 @@ Security model (see docs/superpowers/specs/2026-11-11-devclean-ui-design.md):
 from __future__ import annotations
 
 import argparse
-import contextlib
 import dataclasses
 import hmac
 import http.client
@@ -47,6 +46,7 @@ import devclean_report as report  # noqa: E402
 
 INDEX_HTML = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ui", "index.html")
 MAX_BODY = 64 * 1024
+SETTLE_WITHIN = 300     # seconds after a clean in which a scan can still say what it freed
 CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
        "connect-src 'self'; img-src data:")
 
@@ -91,7 +91,7 @@ class UIServer:
         # neither saved nor compared. Cleans are recorded either way.
         self.track_scans = track_scans
         self.history = hist.History(cfg.home)
-        self._unsettled = None       # (clean id or None, free_before) until the next scan
+        self._unsettled = None       # (clean id or None, free_before, end time) until the next scan
         # What this server was started with; a second `devclean ui` reuses it only on a match.
         self.options = dict(options or {}, fixture=fixture)
         self.token = secrets.token_urlsafe(32)
@@ -224,6 +224,8 @@ class UIServer:
             cfg, gen = self.cfg, self._settings_gen
             # Taken now: only a scan that starts after a clean can say what it freed.
             unsettled, self._unsettled = self._unsettled, None
+            if unsettled and t0 - unsettled[2] > SETTLE_WITHIN:
+                unsettled = None         # free space changed for other reasons since
 
         def on_progress(ev: dict):
             if flight is None:
@@ -270,7 +272,7 @@ class UIServer:
         The page's banner and History both show this number."""
         if unsettled is None:
             return None
-        clean_id, before = unsettled
+        clean_id, before, _ = unsettled
         if clean_id is not None:
             self.history.settle(clean_id, free_after)
         return {"free_before": before, "free_after": free_after, "freed": max(0, free_after - before)}
@@ -512,11 +514,13 @@ class UIServer:
                             e["message"] = msg          # "Included in ..."
             record_outcomes()
         finally:
-            with contextlib.suppress(OSError):      # without an end it reads as interrupted
+            try:
                 record.end(core.free_space(self.cfg.home))
+            except Exception:             # the job must end, and the record's lock go
+                record.abandon()
             with self._lock:
                 job["recorded"] = record.ok
-                self._unsettled = (record.id if record.ok else None, job["free_before"])
+                self._unsettled = (record.id if record.ok else None, job["free_before"], time.time())
                 job["state"] = "done"
                 self.last_request = time.time()   # before clearing the flag: no idle-exit gap
                 self._job_running = False

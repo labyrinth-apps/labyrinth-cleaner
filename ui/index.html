@@ -1792,8 +1792,7 @@ async function clearHistory() {
     return;
   }
   $("histConfirm").hidden = true;
-  H.shown = true;
-  $("histBack").focus();
+  if (H.shown) $("histBack").focus();
   await loadHistory();
 }
 

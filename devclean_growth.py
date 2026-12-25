@@ -18,6 +18,7 @@ from devclean_history import VERSION, _is_number, local_day
 MIN_GROWTH = 500_000_000
 MAX_ROWS = 5
 BASELINE_DAYS = 7
+SAME_SIZE = 0.1                     # a gone item this close to a new one: renamed or replaced
 SAME_DISK = 0.01                    # another total size means another disk
 
 # Compared by their disk-map segment: single apps and packages come and go in the list.
@@ -98,7 +99,22 @@ def compare(current: dict, scans: list, cleans: list, now: float) -> dict:
         if delta >= MIN_GROWTH:
             rows.append({"key": key, "label": label, "delta": delta, "new": new})
 
-    for key, i in _by_key(current).items():
+    now_items = _by_key(current)
+    gone = [i for k, i in before.items() if k not in now_items]
+
+    def moved_from(i):
+        """Takes the closest item that disappeared, of the same category and about this size: a
+        renamed project or a replaced version didn't fill the disk."""
+        near = [g for g in gone if g.get("c") == i.get("c")
+                and abs(g["s"] - i["s"]) <= SAME_SIZE * i["s"]]
+        if not near:
+            return None
+        best = min(near, key=lambda g: abs(g["s"] - i["s"]))
+        gone.remove(best)
+        return best
+
+    # Closest pairs first would need a matching; smallest first keeps it simple and stable.
+    for key, i in sorted(now_items.items(), key=lambda kv: (kv[1]["s"], kv[0])):
         cat = i.get("c")
         if (cat in SKIP_CATEGORIES or key in SKIP_KEYS or cat in unmeasured or key in unmeasured
                 or key.startswith(prefixes)):
@@ -107,7 +123,11 @@ def compare(current: dict, scans: list, cleans: list, now: float) -> dict:
             add(key, i.get("l"), i["s"] - before[key]["s"])
         elif (same_scanner and cat not in AGED_CATEGORIES
               and not _in_new_folder(i.get("p"), current, old)):
-            add(key, i.get("l"), i["s"], new=True)
+            old_item = moved_from(i) if i["s"] >= MIN_GROWTH else None
+            if old_item is None:
+                add(key, i.get("l"), i["s"], new=True)
+            else:
+                add(key, i.get("l"), i["s"] - old_item["s"])
     for seg, (category, label) in SEGMENT_TOTALS.items():
         a, b = (s.get("segments", {}).get(seg) for s in (old, current))
         if category not in unmeasured and _is_number(a) and _is_number(b):

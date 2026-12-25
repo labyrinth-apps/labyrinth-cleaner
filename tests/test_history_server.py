@@ -147,6 +147,31 @@ class HistoryServerTests(ServerTestCase):
             _, data = self.clean(payload["scan_id"], ["derived-data"])
             job = self.wait_job(data["job_id"])
         self.assertEqual(job["items"][0]["status"], "done")
+        self.assertIs(job["recorded"], False)
+        self.assertEqual(self.history()["cleans"][0]["state"], "interrupted")
+        self.assertEqual(self.req("POST", "/api/history/clear", {})[0], 200)
+        self.assertFalse(self.srv._job_running)
+
+    def test_any_error_at_the_end_still_finishes_the_job(self):
+        self.start(runner=Recorder())
+        payload = self.scan()
+        with mock.patch.object(hist.CleanRecord, "end", side_effect=RuntimeError("x")):
+            _, data = self.clean(payload["scan_id"], ["derived-data"])
+            self.wait_job(data["job_id"])
+        self.assertFalse(self.srv._job_running)
+
+    def test_late_scan_does_not_rewrite_what_was_freed(self):
+        self.start(runner=Recorder())
+        payload = self.scan()
+        free = [1000]
+        with mock.patch.object(core, "free_space", lambda p: free[0]):
+            _, data = self.clean(payload["scan_id"], ["derived-data"])
+            self.wait_job(data["job_id"])
+            before = self.history()["cleans"][0]["freed"]
+            self.srv._unsettled = self.srv._unsettled[:2] + (self.srv._unsettled[2] - 3600,)
+            free[0] = 9000
+            self.assertIsNone(self.scan()["settled"])
+        self.assertEqual(self.history()["cleans"][0]["freed"], before)
 
     def test_growth_error_keeps_scan(self):
         self.start()

@@ -71,7 +71,7 @@ def add_history(home: str) -> None:
            item("Documents/Projects/web_app/node_modules", "Web", "web_app/node_modules", 700_000_000)]
     c = hist.History(home, clock=lambda: now - 3.3 * DAY).begin_clean("cli", cut, res.free_bytes)
     c.outcome(cut[0].key, "done")
-    c._release()                            # as if the process died here
+    c.abandon()                             # as if the process died here
 
 
 def main() -> int:
